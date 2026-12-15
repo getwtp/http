@@ -19,6 +19,11 @@ const OP_CLOSE: u8 = 0x8;
 const OP_PING: u8 = 0x9;
 const OP_PONG: u8 = 0xA;
 
+/// Most bytes of upgrade reply this client will accept. Anything valid is a few
+/// hundred bytes; the cap is here because the peer on the other end may never
+/// send the blank line that ends the head.
+const MAX_UPGRADE_HEAD: usize = 8 * 1024;
+
 pub struct Carrier {
     tcp: TcpStream,
     buf: Vec<u8>,
@@ -93,6 +98,12 @@ impl Carrier {
             head.push(byte[0]);
             if head.ends_with(b"\r\n\r\n") {
                 return Ok(head);
+            }
+            if head.len() >= MAX_UPGRADE_HEAD {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("relay upgrade reply is larger than {MAX_UPGRADE_HEAD} bytes"),
+                ));
             }
         }
     }

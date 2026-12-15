@@ -6,5 +6,5 @@ pub mod socket;
 pub mod tls;
 pub mod url;
 
-pub use http::{fetch, Response, Timings};
+pub use http::{fetch, fetch_with, Limits, Response, Timings};
 pub use url::Url;

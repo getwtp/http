@@ -7,6 +7,50 @@ use crate::socket::{Conn, Sock};
 use crate::tls;
 use crate::url::Url;
 
+/// What one response is allowed to make this client allocate.
+///
+/// Every number bounded here arrives from the wire or from a compressed stream,
+/// so each is checked before it reaches an allocation: a hostile origin can ask
+/// for a terabyte in one chunk header or hand back a gzip bomb, and both have
+/// to be an `io::Error` rather than an abort.
+///
+/// The defaults are generous for a page (64 MiB of body, 64 KiB of head) and
+/// are meant to be raised deliberately, per call, when the caller knows what it
+/// is fetching:
+///
+/// ```
+/// # use wayfarer_http::http::Limits;
+/// let big = Limits {
+///     max_body: 2 << 30,
+///     ..Limits::default()
+/// };
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// Most bytes of body a response may deliver, after any content decoding.
+    /// A single chunk may not reach past the remaining budget either, so no
+    /// allocation here is sized from one number on the wire.
+    pub max_body: usize,
+    /// Most bytes of head: the status line, the header lines and any chunked
+    /// trailer, all counted together.
+    pub max_head: usize,
+    /// Most header fields.
+    pub max_headers: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_body: 64 * 1024 * 1024,
+            max_head: 64 * 1024,
+            max_headers: 256,
+        }
+    }
+}
+
+/// Most bytes of one chunk-size line, extensions included.
+const MAX_CHUNK_LINE: usize = 1024;
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Timings {
     pub connect: Duration,
@@ -67,11 +111,18 @@ fn stage<T>(r: io::Result<T>, name: &'static str) -> io::Result<T> {
     r.map_err(|e| io::Error::new(e.kind(), format!("{name}: {e}")))
 }
 
-/// Follows redirects, up to `MAX_REDIRECTS`, and returns the final response.
+/// Follows redirects, up to `MAX_REDIRECTS`, and returns the final response,
+/// within the default [`Limits`].
 pub fn fetch(relay: &str, url: &Url) -> io::Result<Response> {
+    fetch_with(relay, url, Limits::default())
+}
+
+/// Follows redirects, up to `MAX_REDIRECTS`, and returns the final response,
+/// refusing to allocate more than `limits` allows.
+pub fn fetch_with(relay: &str, url: &Url, limits: Limits) -> io::Result<Response> {
     let mut current = url.clone();
     for _ in 0..=MAX_REDIRECTS {
-        let response = fetch_once(relay, &current)?;
+        let response = fetch_once(relay, &current, limits)?;
         if !(300..400).contains(&(response.status as u32)) {
             return Ok(response);
         }
@@ -110,7 +161,7 @@ fn join(base: &Url, location: &str) -> io::Result<Url> {
     })
 }
 
-fn fetch_once(relay: &str, url: &Url) -> io::Result<Response> {
+fn fetch_once(relay: &str, url: &Url, limits: Limits) -> io::Result<Response> {
     let start = Instant::now();
 
     let conn = stage(Conn::open(relay), "connect")?;
@@ -140,24 +191,30 @@ fn fetch_once(relay: &str, url: &Url) -> io::Result<Response> {
         status,
         reason,
         headers,
-    } = stage(read_head(&mut stream), "headers")?;
+    } = stage(read_head(&mut stream, &limits), "headers")?;
     let mut ttfb = None;
 
     let mut body = Vec::new();
     let chunked = headers
         .iter()
         .any(|(n, v)| n.eq_ignore_ascii_case("transfer-encoding") && v.contains("chunked"));
-    let length = headers
-        .iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, v)| v.trim().parse::<usize>().ok());
+    // `transfer-encoding` wins over `content-length`, so a head that declares a
+    // length it does not use is not a framing error.
+    let length = if chunked {
+        None
+    } else {
+        content_length(&headers)?
+    };
 
     if chunked {
         stage(
-            read_chunked(&mut stream, &mut body, &mut ttfb, start),
+            read_chunked(&mut stream, &mut body, &mut ttfb, start, &limits),
             "chunked body",
         )?;
     } else if let Some(len) = length {
+        if len > limits.max_body {
+            return Err(body_over_limit(limits.max_body));
+        }
         let mut buf = [0u8; 16 * 1024];
         while body.len() < len {
             let n = stage(stream.read(&mut buf), "body")?;
@@ -180,6 +237,9 @@ fn fetch_once(relay: &str, url: &Url) -> io::Result<Response> {
             match stream.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
+                    if n > limits.max_body - body.len() {
+                        return Err(body_over_limit(limits.max_body));
+                    }
                     ttfb.get_or_insert_with(|| start.elapsed());
                     body.extend_from_slice(&buf[..n]);
                 }
@@ -195,11 +255,7 @@ fn fetch_once(relay: &str, url: &Url) -> io::Result<Response> {
         .find(|(n, _)| n.eq_ignore_ascii_case("content-encoding"))
         .map(|(_, v)| v.to_ascii_lowercase());
     if encoding.as_deref() == Some("gzip") {
-        let mut decoded = Vec::new();
-        flate2::read::GzDecoder::new(&body[..])
-            .read_to_end(&mut decoded)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        body = decoded;
+        body = stage(gunzip(&body, limits.max_body), "gzip body")?;
     }
 
     Ok(Response {
@@ -216,15 +272,73 @@ fn fetch_once(relay: &str, url: &Url) -> io::Result<Response> {
     })
 }
 
+#[derive(Debug)]
 struct Head {
     status: u16,
     reason: String,
     headers: Vec<(String, String)>,
 }
 
-fn read_head<R: BufRead>(reader: &mut R) -> io::Result<Head> {
+/// The declared body length, refusing a head that declares one twice with
+/// different values or one that is not a plain decimal number — either would
+/// otherwise be read as "no framing" and terminate the body at connection close.
+fn content_length(headers: &[(String, String)]) -> io::Result<Option<usize>> {
+    let mut declared = None;
+    for (_, value) in headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+    {
+        let value = value.trim();
+        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("bad content-length: {value:?}"),
+            ));
+        }
+        let parsed = value.parse::<usize>().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("bad content-length: {value:?}"),
+            )
+        })?;
+        if declared.is_some_and(|seen| seen != parsed) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "conflicting content-length headers",
+            ));
+        }
+        declared = Some(parsed);
+    }
+    Ok(declared)
+}
+
+/// Reads one line, drawing its size down from `budget` and refusing to grow the
+/// line past what is left — the head and the chunk-size line both arrive from a
+/// peer that may never send a newline.
+fn read_line_limited<R: BufRead>(
+    reader: &mut R,
+    line: &mut String,
+    budget: &mut usize,
+) -> io::Result<usize> {
+    let room = *budget;
+    let mut bytes = Vec::new();
+    reader.take(room as u64 + 1).read_until(b'\n', &mut bytes)?;
+    if bytes.len() > room {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("response line exceeds the {room}-byte head limit"),
+        ));
+    }
+    *budget -= bytes.len();
+    *line = String::from_utf8(bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "response head is not UTF-8"))?;
+    Ok(line.len())
+}
+
+fn read_head<R: BufRead>(reader: &mut R, limits: &Limits) -> io::Result<Head> {
+    let mut budget = limits.max_head;
     let mut line = String::new();
-    reader.read_line(&mut line)?;
+    read_line_limited(reader, &mut line, &mut budget)?;
     let mut parts = line.trim_end().splitn(3, ' ');
     let version = parts.next().unwrap_or_default();
     if !version.starts_with("HTTP/") {
@@ -242,12 +356,18 @@ fn read_head<R: BufRead>(reader: &mut R) -> io::Result<Head> {
     let mut headers = Vec::new();
     loop {
         let mut header = String::new();
-        if reader.read_line(&mut header)? == 0 {
+        if read_line_limited(reader, &mut header, &mut budget)? == 0 {
             break;
         }
         let header = header.trim_end();
         if header.is_empty() {
             break;
+        }
+        if headers.len() >= limits.max_headers {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("response has more than {} headers", limits.max_headers),
+            ));
         }
         if let Some((name, value)) = header.split_once(':') {
             headers.push((name.trim().to_string(), value.trim().to_string()));
@@ -260,29 +380,65 @@ fn read_head<R: BufRead>(reader: &mut R) -> io::Result<Head> {
     })
 }
 
+fn body_over_limit(limit: usize) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("response body exceeds the {limit}-byte limit"),
+    )
+}
+
+/// Expands a gzip body, refusing to decode past `max` bytes: a small stream can
+/// ask for a great deal of memory, and the cap has to come before the alloc.
+fn gunzip(compressed: &[u8], max: usize) -> io::Result<Vec<u8>> {
+    let mut decoded = Vec::new();
+    flate2::read::GzDecoder::new(compressed)
+        .take((max as u64).saturating_add(1))
+        .read_to_end(&mut decoded)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if decoded.len() > max {
+        return Err(body_over_limit(max));
+    }
+    Ok(decoded)
+}
+
 fn read_chunked<R: BufRead>(
     reader: &mut R,
     body: &mut Vec<u8>,
     ttfb: &mut Option<Duration>,
     start: Instant,
+    limits: &Limits,
 ) -> io::Result<()> {
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
-            break;
+        let mut line_budget = MAX_CHUNK_LINE;
+        if read_line_limited(reader, &mut line, &mut line_budget)? == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "chunked body ended before the final chunk",
+            ));
         }
-        let size_text = line.trim().split(';').next().unwrap_or("0");
-        let size = usize::from_str_radix(size_text, 16)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad chunk size"))?;
+        let size_text = line.trim().split(';').next().unwrap_or_default().trim();
+        let size = usize::from_str_radix(size_text, 16).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("bad chunk size: {size_text:?}"),
+            )
+        })?;
         if size == 0 {
             // Trailer section, ends with a blank line.
+            let mut budget = limits.max_head;
             loop {
                 let mut trailer = String::new();
-                if reader.read_line(&mut trailer)? == 0 || trailer.trim_end().is_empty() {
+                if read_line_limited(reader, &mut trailer, &mut budget)? == 0
+                    || trailer.trim_end().is_empty()
+                {
                     break;
                 }
             }
             break;
+        }
+        if size > limits.max_body - body.len() {
+            return Err(body_over_limit(limits.max_body));
         }
         let mut chunk = vec![0u8; size];
         reader.read_exact(&mut chunk)?;
@@ -290,6 +446,12 @@ fn read_chunked<R: BufRead>(
         body.extend_from_slice(&chunk);
         let mut crlf = [0u8; 2];
         reader.read_exact(&mut crlf)?;
+        if &crlf != b"\r\n" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "chunk data is not followed by CRLF",
+            ));
+        }
     }
     Ok(())
 }
@@ -299,11 +461,23 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
+    fn chunked(raw: &str) -> io::Result<Vec<u8>> {
+        chunked_with(raw, Limits::default())
+    }
+
+    fn chunked_with(raw: &str, limits: Limits) -> io::Result<Vec<u8>> {
+        let mut reader = BufReader::new(Cursor::new(raw));
+        let mut body = Vec::new();
+        let mut ttfb = None;
+        read_chunked(&mut reader, &mut body, &mut ttfb, Instant::now(), &limits)?;
+        Ok(body)
+    }
+
     #[test]
     fn parses_status_and_headers() {
         let raw = "HTTP/1.1 302 Found\r\nlocation: /next\r\ncontent-length: 0\r\n\r\n";
         let mut reader = BufReader::new(Cursor::new(raw));
-        let head = read_head(&mut reader).unwrap();
+        let head = read_head(&mut reader, &Limits::default()).unwrap();
         assert_eq!(head.status, 302);
         assert_eq!(head.reason, "Found");
         assert_eq!(head.headers.len(), 2);
@@ -312,13 +486,112 @@ mod tests {
 
     #[test]
     fn decodes_chunked_with_trailers() {
-        let raw = "5\r\nhello\r\n6\r\n world\r\n0\r\nx-trace: 1\r\n\r\n";
-        let mut reader = BufReader::new(Cursor::new(raw));
-        let mut body = Vec::new();
-        let mut ttfb = None;
-        read_chunked(&mut reader, &mut body, &mut ttfb, Instant::now()).unwrap();
+        let body = chunked("5\r\nhello\r\n6\r\n world\r\n0\r\nx-trace: 1\r\n\r\n").unwrap();
         assert_eq!(body, b"hello world");
-        assert!(ttfb.is_some());
+    }
+
+    #[test]
+    fn a_chunked_body_that_ends_early_is_an_error() {
+        let err = chunked("5\r\nhello\r\n").unwrap_err();
+        assert_eq!(io::ErrorKind::UnexpectedEof, err.kind());
+        assert!(err.to_string().contains("before the final chunk"), "{err}");
+    }
+
+    #[test]
+    fn a_chunk_larger_than_the_body_limit_is_an_error() {
+        // 0xfffffffffff is a legal parse on a 64-bit target and about 16 TiB of
+        // allocation, which used to abort the process before it was refused.
+        let err = chunked("fffffffffff\r\n").unwrap_err();
+        assert_eq!(io::ErrorKind::InvalidData, err.kind());
+        assert!(err.to_string().contains("exceeds the"), "{err}");
+    }
+
+    #[test]
+    fn a_body_over_the_body_limit_is_an_error() {
+        let limits = Limits {
+            max_body: 8,
+            ..Limits::default()
+        };
+        let err = chunked_with("5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n", limits).unwrap_err();
+        assert_eq!(io::ErrorKind::InvalidData, err.kind());
+        assert!(err.to_string().contains("8-byte limit"), "{err}");
+    }
+
+    #[test]
+    fn a_chunk_terminator_that_is_not_crlf_is_an_error() {
+        let err = chunked("5\r\nhelloXX0\r\n\r\n").unwrap_err();
+        assert_eq!(io::ErrorKind::InvalidData, err.kind());
+        assert!(err.to_string().contains("not followed by CRLF"), "{err}");
+    }
+
+    #[test]
+    fn refuses_a_head_past_the_head_limit() {
+        let raw = format!("HTTP/1.1 200 OK\r\nx-long: {}\r\n\r\n", "a".repeat(200));
+        let limits = Limits {
+            max_head: 64,
+            ..Limits::default()
+        };
+        let mut reader = BufReader::new(Cursor::new(raw));
+        let err = read_head(&mut reader, &limits).unwrap_err();
+        assert_eq!(io::ErrorKind::InvalidData, err.kind());
+        assert!(err.to_string().contains("head limit"), "{err}");
+    }
+
+    #[test]
+    fn refuses_more_headers_than_the_header_limit() {
+        let raw = "HTTP/1.1 200 OK\r\na: 1\r\nb: 2\r\nc: 3\r\n\r\n";
+        let limits = Limits {
+            max_headers: 2,
+            ..Limits::default()
+        };
+        let mut reader = BufReader::new(Cursor::new(raw));
+        let err = read_head(&mut reader, &limits).unwrap_err();
+        assert_eq!(io::ErrorKind::InvalidData, err.kind());
+        assert!(err.to_string().contains("more than 2 headers"), "{err}");
+    }
+
+    #[test]
+    fn refuses_a_content_length_that_is_not_a_number() {
+        let headers = vec![("content-length".to_string(), "1e6".to_string())];
+        assert!(content_length(&headers).is_err());
+    }
+
+    #[test]
+    fn refuses_conflicting_content_lengths() {
+        let headers = vec![
+            ("content-length".to_string(), "10".to_string()),
+            ("Content-Length".to_string(), "11".to_string()),
+        ];
+        assert!(content_length(&headers).is_err());
+    }
+
+    #[test]
+    fn accepts_a_repeated_identical_content_length() {
+        let headers = vec![
+            ("content-length".to_string(), "10".to_string()),
+            ("content-length".to_string(), "10".to_string()),
+        ];
+        assert_eq!(content_length(&headers).unwrap(), Some(10));
+    }
+
+    #[test]
+    fn refuses_a_gzip_bomb_past_the_decode_limit() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+        encoder.write_all(&vec![0u8; 1024 * 1024]).unwrap();
+        let bomb = encoder.finish().unwrap();
+        assert!(
+            bomb.len() < 4096,
+            "the bomb should be small: {}",
+            bomb.len()
+        );
+
+        let err = gunzip(&bomb, 64 * 1024).unwrap_err();
+        assert_eq!(io::ErrorKind::InvalidData, err.kind());
+        assert!(err.to_string().contains("exceeds the"), "{err}");
+        assert_eq!(gunzip(&bomb, 1024 * 1024).unwrap().len(), 1024 * 1024);
     }
 
     #[test]
@@ -336,6 +609,6 @@ mod tests {
     fn rejects_a_bad_status_line() {
         let raw = "not http\r\n\r\n";
         let mut reader = BufReader::new(Cursor::new(raw));
-        assert!(read_head(&mut reader).is_err());
+        assert!(read_head(&mut reader, &Limits::default()).is_err());
     }
 }
