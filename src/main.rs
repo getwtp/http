@@ -1,0 +1,110 @@
+//! `wayfarer fetch <url>` — one HTTPS request through a relay, with timings.
+
+use std::io::Write;
+use std::process::ExitCode;
+
+use wayfarer::{fetch, Url};
+
+const USAGE: &str = "\
+usage: wayfarer fetch <url> [options]
+
+options:
+  --relay <host:port>   relay to use (default 127.0.0.1:8081)
+  --body                write the response body to stdout
+  --out <path>          write the response body to a file
+";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        eprint!("{USAGE}");
+        return ExitCode::from(2);
+    }
+    if args[0] != "fetch" {
+        eprintln!("unknown command: {}\n\n{USAGE}", args[0]);
+        return ExitCode::from(2);
+    }
+
+    let mut url_arg = None;
+    let mut relay = "127.0.0.1:8081".to_string();
+    let mut show_body = false;
+    let mut out_path = None;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--relay" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => relay = v.clone(),
+                    None => {
+                        eprintln!("--relay needs a value");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--body" => show_body = true,
+            "--out" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => out_path = Some(v.clone()),
+                    None => {
+                        eprintln!("--out needs a path");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            other => url_arg = Some(other.to_string()),
+        }
+        i += 1;
+    }
+
+    let Some(url_arg) = url_arg else {
+        eprintln!("no url given\n\n{USAGE}");
+        return ExitCode::from(2);
+    };
+
+    let url = match Url::parse(&url_arg) {
+        Ok(u) => u,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let response = match fetch(&relay, &url) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("fetch failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    println!("{} {} {}", url_arg, response.status, response.reason);
+    for (name, value) in &response.headers {
+        println!("  {name}: {value}");
+    }
+    println!(
+        "  body: {} bytes, connect {}ms, tls {}ms, ttfb {}ms, total {}ms",
+        response.body.len(),
+        response.timings.connect.as_millis(),
+        response.timings.tls.as_millis(),
+        response.timings.ttfb.as_millis(),
+        response.timings.total.as_millis(),
+    );
+
+    if let Some(path) = out_path {
+        if let Err(e) = std::fs::write(&path, &response.body) {
+            eprintln!("could not write {path}: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if show_body {
+        let _ = std::io::stdout().write_all(&response.body);
+    }
+
+    if response.status >= 400 {
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}

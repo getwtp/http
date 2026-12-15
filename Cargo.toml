@@ -1,0 +1,21 @@
+[package]
+name = "wayfarer"
+version = "0.1.0"
+edition = "2021"
+description = "TLS and HTTP on top of WTP"
+license = "AGPL-3.0-only"
+
+[[bin]]
+name = "wayfarer"
+path = "src/main.rs"
+
+[dependencies]
+wtp = { path = "../translator" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+sha1 = "0.10"
+base64 = "0.22"
+getrandom = "0.2"
+flate2 = "1"
+
+[dev-dependencies]

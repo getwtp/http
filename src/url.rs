@@ -1,0 +1,92 @@
+//! Just enough URL parsing for fetching: scheme, host, port, path.
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Url {
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+}
+
+impl Url {
+    pub fn parse(input: &str) -> Result<Self, String> {
+        let (scheme, rest) = input
+            .split_once("://")
+            .ok_or_else(|| format!("not a URL: {input}"))?;
+        let scheme = scheme.to_ascii_lowercase();
+        if scheme != "http" && scheme != "https" {
+            return Err(format!("unsupported scheme: {scheme}"));
+        }
+
+        let default_port = if scheme == "https" { 443 } else { 80 };
+        let split = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..split];
+        let path = if split == rest.len() {
+            "/".to_string()
+        } else {
+            let tail = &rest[split..];
+            match tail.strip_prefix('#').map(|f| format!("/{f}")) {
+                Some(fragment_only) => fragment_only,
+                None => tail.trim_end_matches('#').to_string(),
+            }
+        };
+
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((h, p)) if !h.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
+                let port = p.parse().map_err(|_| format!("bad port: {p}"))?;
+                (h.to_string(), port)
+            }
+            _ => (authority.to_string(), default_port),
+        };
+        if host.is_empty() {
+            return Err("empty host".to_string());
+        }
+
+        Ok(Self {
+            scheme,
+            host,
+            port,
+            path: if path.is_empty() {
+                "/".to_string()
+            } else {
+                path
+            },
+        })
+    }
+
+    pub fn authority(&self) -> String {
+        let default = if self.scheme == "https" { 443 } else { 80 };
+        if self.port == default {
+            self.host.clone()
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_https_with_default_port() {
+        let u = Url::parse("https://example.com/a?b=1").unwrap();
+        assert_eq!(u.host, "example.com");
+        assert_eq!(u.port, 443);
+        assert_eq!(u.path, "/a?b=1");
+    }
+
+    #[test]
+    fn parses_explicit_port_and_bare_host() {
+        let u = Url::parse("http://127.0.0.1:8080").unwrap();
+        assert_eq!(u.port, 8080);
+        assert_eq!(u.path, "/");
+        assert_eq!(u.authority(), "127.0.0.1:8080");
+    }
+
+    #[test]
+    fn rejects_other_schemes() {
+        assert!(Url::parse("ftp://example.com").is_err());
+        assert!(Url::parse("example.com").is_err());
+    }
+}

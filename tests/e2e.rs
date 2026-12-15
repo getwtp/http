@@ -1,0 +1,131 @@
+//! End to end: this client, a real relay, a real HTTP server.
+//!
+//! The relay is the Node reference implementation, spawned as a child process,
+//! because that is what the client will actually talk to.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Command};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use wayfarer::{fetch, Url};
+
+fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+/// Serves `responses` in order, one per connection, then exits the thread.
+fn serve(port: u16, responses: Vec<String>) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        for response in responses {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf);
+            socket.write_all(response.as_bytes()).unwrap();
+            socket.flush().unwrap();
+        }
+    })
+}
+
+fn stop(mut relay: Child) {
+    let _ = relay.kill();
+    let _ = relay.wait();
+}
+
+fn relay_path() -> PathBuf {
+    // Not canonicalized: on Windows that yields a \?\ path, which node refuses.
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../relay/src/relay.mjs")
+}
+
+fn start_relay(port: u16, allow_port: u16) -> Child {
+    let mut child = Command::new("node")
+        .arg(relay_path())
+        .arg(port.to_string())
+        .arg("--allow-private")
+        .arg(format!("--ports={allow_port}"))
+        .spawn()
+        .expect("could not start the relay");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return child;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    panic!("relay did not start listening on {port}");
+}
+
+#[test]
+fn fetches_a_plain_http_body_through_the_relay() {
+    let web = free_port();
+    let relay_port = free_port();
+    let server = serve(
+        web,
+        vec![
+            "HTTP/1.1 200 OK\r\ncontent-length: 11\r\nconnection: close\r\n\r\nhello world"
+                .to_string(),
+        ],
+    );
+    let relay = start_relay(relay_port, web);
+
+    let url = Url::parse(&format!("http://127.0.0.1:{web}/")).unwrap();
+    let response = fetch(&format!("127.0.0.1:{relay_port}"), &url).expect("fetch failed");
+
+    assert_eq!(200, response.status);
+    assert_eq!(b"hello world", &response.body[..]);
+
+    stop(relay);
+    server.join().unwrap();
+}
+
+#[test]
+fn follows_a_redirect() {
+    let web = free_port();
+    let relay_port = free_port();
+    let server = serve(
+        web,
+        vec![
+            "HTTP/1.1 302 Found\r\nlocation: /new\r\ncontent-length: 0\r\n\r\n".to_string(),
+            "HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\nmoved".to_string(),
+        ],
+    );
+    let relay = start_relay(relay_port, web);
+
+    let url = Url::parse(&format!("http://127.0.0.1:{web}/old")).unwrap();
+    let response = fetch(&format!("127.0.0.1:{relay_port}"), &url).expect("fetch failed");
+
+    assert_eq!(200, response.status);
+    assert_eq!(b"moved", &response.body[..]);
+
+    stop(relay);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_truncated_body_is_an_error_not_a_short_read() {
+    let web = free_port();
+    let relay_port = free_port();
+    let server = serve(
+        web,
+        vec![
+            "HTTP/1.1 200 OK\r\ncontent-length: 100\r\nconnection: close\r\n\r\nonly a few"
+                .to_string(),
+        ],
+    );
+    let relay = start_relay(relay_port, web);
+
+    let url = Url::parse(&format!("http://127.0.0.1:{web}/")).unwrap();
+    let result = fetch(&format!("127.0.0.1:{relay_port}"), &url);
+
+    assert!(result.is_err(), "a short body must not look complete");
+
+    stop(relay);
+    server.join().unwrap();
+}
