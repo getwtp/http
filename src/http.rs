@@ -154,7 +154,7 @@ fn fetch_once(relay: &str, url: &Url) -> io::Result<Response> {
 
     if chunked {
         stage(
-            read_chunked(&mut stream, &mut body, &mut ttfb),
+            read_chunked(&mut stream, &mut body, &mut ttfb, start),
             "chunked body",
         )?;
     } else if let Some(len) = length {
@@ -264,8 +264,8 @@ fn read_chunked<R: BufRead>(
     reader: &mut R,
     body: &mut Vec<u8>,
     ttfb: &mut Option<Duration>,
+    start: Instant,
 ) -> io::Result<()> {
-    let start = Instant::now();
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 {
@@ -316,7 +316,7 @@ mod tests {
         let mut reader = BufReader::new(Cursor::new(raw));
         let mut body = Vec::new();
         let mut ttfb = None;
-        read_chunked(&mut reader, &mut body, &mut ttfb).unwrap();
+        read_chunked(&mut reader, &mut body, &mut ttfb, Instant::now()).unwrap();
         assert_eq!(body, b"hello world");
         assert!(ttfb.is_some());
     }
