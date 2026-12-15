@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use wayfarer::{fetch, Url};
+use wayfarer_http::{fetch, Url};
 
 fn free_port() -> u16 {
     // `bind(0)` hands out a port and then lets it go, so the next `bind(0)` in a
@@ -52,7 +52,22 @@ fn stop(mut relay: Child) {
 
 fn relay_path() -> PathBuf {
     // Not canonicalized: on Windows that yields a \?\ path, which node refuses.
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../relay/src/relay.mjs")
+    // The reference relay is another repository now, so a checkout of this crate
+    // alone has none: WTP_RELAY_DIR names it, and the fallback is the sibling
+    // checkout that the CI job makes (../wayfarer/relay).
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let candidates = match std::env::var("WTP_RELAY_DIR") {
+        Ok(dir) => vec![PathBuf::from(dir)],
+        Err(_) => vec![
+            manifest.join("../relay"),
+            manifest.join("../wayfarer/relay"),
+        ],
+    };
+    candidates
+        .into_iter()
+        .map(|dir| dir.join("src/relay.mjs"))
+        .find(|path| path.exists())
+        .unwrap_or_else(|| manifest.join("../wayfarer/relay/src/relay.mjs"))
 }
 
 fn start_relay(port: u16, allow_port: u16) -> Child {

@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # The reference relay lives in the contract repository; the end-to-end tests
+  # spawn it from the checkout made below.
+  WTP_RELAY_DIR: ${{ github.workspace }}/wayfarer/relay
+
+jobs:
+  test:
+    name: test and lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out the reference relay
+        uses: actions/checkout@v4
+        with:
+          repository: getwtp/wayfarer
+          ref: v1.1.0
+          path: wayfarer
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci --prefix wayfarer/relay
+      - name: Add clippy and rustfmt
+        run: rustup component add clippy rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test

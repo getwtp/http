@@ -3,7 +3,7 @@
 use std::io::Write;
 use std::process::ExitCode;
 
-use wayfarer::{fetch, Url};
+use wayfarer_http::{fetch, Url};
 
 const USAGE: &str = "\
 usage: wayfarer fetch <url> [options]

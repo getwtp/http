@@ -1,9 +1,13 @@
 [package]
-name = "wayfarer"
+name = "wayfarer-http"
 version = "1.1.0"
 edition = "2021"
-description = "TLS and HTTP on top of WTP"
+description = "HTTP/1.1 and TLS over WTP: the HTTP/HTTPS layer of a Wayfarer proxy"
 license = "AGPL-3.0-only"
+repository = "https://github.com/getwtp/http"
+readme = "README.md"
+keywords = ["http", "proxy", "wtp", "tls"]
+categories = ["network-programming"]
 
 [[bin]]
 name = "wayfarer"
