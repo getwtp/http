@@ -11,7 +11,7 @@ knows nothing about service workers, page rewriting or the proxy's UI.
 ## Commands
 
 ```sh
-cargo test                    # 7 unit, 3 end-to-end
+cargo test                    # 17 unit, 6 end-to-end
 cargo clippy --all-targets    # must be clean; clippy::all is denied
 cargo fmt --check
 ```

@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use wayfarer_http::{fetch, Url};
+use wayfarer_http::{fetch, fetch_with, Limits, Url};
 
 fn free_port() -> u16 {
     // `bind(0)` hands out a port and then lets it go, so the next `bind(0)` in a
@@ -154,6 +154,94 @@ fn a_truncated_body_is_an_error_not_a_short_read() {
     let result = fetch(&format!("127.0.0.1:{relay_port}"), &url);
 
     assert!(result.is_err(), "a short body must not look complete");
+
+    stop(relay);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_truncated_chunked_body_is_an_error_not_a_short_read() {
+    let web = free_port();
+    let relay_port = free_port();
+    let server = serve(
+        web,
+        vec![
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n\
+             5\r\nhello\r\n"
+                .to_string(),
+        ],
+    );
+    let relay = start_relay(relay_port, web);
+
+    let url = Url::parse(&format!("http://127.0.0.1:{web}/")).unwrap();
+    let result = fetch(&format!("127.0.0.1:{relay_port}"), &url);
+
+    let err = result.expect_err("a truncated chunked body must not look complete");
+    assert!(
+        err.to_string().contains("before the final chunk"),
+        "unexpected error: {err}"
+    );
+
+    stop(relay);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_chunked_body_arrives_whole() {
+    let web = free_port();
+    let relay_port = free_port();
+    let server = serve(
+        web,
+        vec![
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n\
+             5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+                .to_string(),
+        ],
+    );
+    let relay = start_relay(relay_port, web);
+
+    let url = Url::parse(&format!("http://127.0.0.1:{web}/")).unwrap();
+    let response = fetch(&format!("127.0.0.1:{relay_port}"), &url).expect("fetch failed");
+
+    assert_eq!(b"hello world", &response.body[..]);
+
+    stop(relay);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_body_over_the_limit_is_an_error_until_the_caller_raises_it() {
+    let web = free_port();
+    let relay_port = free_port();
+    let server = serve(
+        web,
+        vec![
+            "HTTP/1.1 200 OK\r\ncontent-length: 11\r\nconnection: close\r\n\r\nhello world"
+                .to_string(),
+            "HTTP/1.1 200 OK\r\ncontent-length: 11\r\nconnection: close\r\n\r\nhello world"
+                .to_string(),
+        ],
+    );
+    let relay = start_relay(relay_port, web);
+
+    let url = Url::parse(&format!("http://127.0.0.1:{web}/")).unwrap();
+    let tight = Limits {
+        max_body: 8,
+        ..Limits::default()
+    };
+    let refused = fetch_with(&format!("127.0.0.1:{relay_port}"), &url, tight);
+    assert!(
+        refused.is_err(),
+        "a body past the limit must not be returned"
+    );
+
+    let raised = Limits {
+        max_body: 11,
+        ..Limits::default()
+    };
+    let response = fetch_with(&format!("127.0.0.1:{relay_port}"), &url, raised)
+        .expect("the raised limit should allow the body");
+    assert_eq!(b"hello world", &response.body[..]);
 
     stop(relay);
     server.join().unwrap();

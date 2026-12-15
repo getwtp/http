@@ -3,7 +3,7 @@
 use std::io::Write;
 use std::process::ExitCode;
 
-use wayfarer_http::{fetch, Url};
+use wayfarer_http::{fetch_with, Limits, Url};
 
 const USAGE: &str = "\
 usage: wayfarer fetch <url> [options]
@@ -12,6 +12,7 @@ options:
   --relay <host:port>   relay to use (default 127.0.0.1:8081)
   --body                write the response body to stdout
   --out <path>          write the response body to a file
+  --max-body <bytes>    most body to accept (default 64 MiB)
 ";
 
 fn main() -> ExitCode {
@@ -29,6 +30,7 @@ fn main() -> ExitCode {
     let mut relay = "127.0.0.1:8081".to_string();
     let mut show_body = false;
     let mut out_path = None;
+    let mut limits = Limits::default();
 
     let mut i = 1;
     while i < args.len() {
@@ -54,6 +56,16 @@ fn main() -> ExitCode {
                     }
                 }
             }
+            "--max-body" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<usize>().ok()) {
+                    Some(bytes) => limits.max_body = bytes,
+                    None => {
+                        eprintln!("--max-body needs a byte count");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             other => url_arg = Some(other.to_string()),
         }
         i += 1;
@@ -72,7 +84,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let response = match fetch(&relay, &url) {
+    let response = match fetch_with(&relay, &url, limits) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("fetch failed: {e}");
