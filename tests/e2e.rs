@@ -6,7 +6,7 @@
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
-use wayfarer_http::{fetch, fetch_with, fetch_with_options, Limits, Options, Timeouts, Url};
+use wayfarer_http::{
+    fetch, fetch_with, fetch_with_options, Limits, Options, Request, Response, Timeouts, Url,
+};
 
 fn free_port() -> u16 {
     // `bind(0)` hands out a port and then lets it go, so the next `bind(0)` in a
@@ -55,6 +57,26 @@ fn serve_bytes(port: u16, responses: Vec<Vec<u8>>) -> thread::JoinHandle<()> {
     })
 }
 
+/// Reads a response body to its end through the `Read` it is.
+fn slurp(response: &mut Response) -> Vec<u8> {
+    let mut body = Vec::new();
+    response
+        .body
+        .read_to_end(&mut body)
+        .expect("could not read the body");
+    body
+}
+
+/// The error a body ends with, which is where a truncated transfer shows up now
+/// that the head is returned before the body is read.
+fn slurp_err(response: &mut Response) -> io::Error {
+    let mut body = Vec::new();
+    response
+        .body
+        .read_to_end(&mut body)
+        .expect_err("a body that is short must not read as complete")
+}
+
 fn stop(mut relay: Child) {
     let _ = relay.kill();
     let _ = relay.wait();
@@ -81,6 +103,48 @@ fn serve_capturing(
         }
     });
     (handle, seen)
+}
+
+/// `serve`, keeping the whole request head of every connection it answers: the
+/// fields the caller set are only proven by what the origin received.
+fn serve_capturing_heads(
+    port: u16,
+    responses: Vec<String>,
+) -> (thread::JoinHandle<()>, Arc<Mutex<Vec<String>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let requests = Arc::clone(&seen);
+    let handle = thread::spawn(move || {
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        for response in responses {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = socket.read(&mut buf).unwrap_or(0);
+            requests
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&buf[..n]).to_string());
+            socket.write_all(response.as_bytes()).unwrap();
+            socket.flush().unwrap();
+        }
+    });
+    (handle, seen)
+}
+
+/// An origin that sends the head and one byte-range worth of body, waits, and
+/// only then sends the rest: a client that buffered the body would be seen
+/// waiting for the second write.
+fn serve_slowly(port: u16, first: &'static [u8], rest: &'static [u8], pause: Duration) {
+    thread::spawn(move || {
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = socket.read(&mut buf);
+        socket.write_all(first).unwrap();
+        socket.flush().unwrap();
+        thread::sleep(pause);
+        let _ = socket.write_all(rest);
+        let _ = socket.flush();
+    });
 }
 
 fn relay_path() -> PathBuf {
@@ -143,10 +207,11 @@ fn fetches_a_plain_http_body_through_the_relay() {
     let relay = start_relay(relay_port, &[web]);
 
     let url = Url::parse(&format!("http://127.0.0.1:{web}/")).unwrap();
-    let response = fetch(&format!("127.0.0.1:{relay_port}"), &url).expect("fetch failed");
+    let mut response =
+        fetch(&format!("127.0.0.1:{relay_port}"), &Request::get(&url)).expect("fetch failed");
 
     assert_eq!(200, response.status);
-    assert_eq!(b"hello world", &response.body[..]);
+    assert_eq!(b"hello world", &slurp(&mut response)[..]);
 
     stop(relay);
     server.join().unwrap();
@@ -167,7 +232,7 @@ fn the_request_line_carries_no_fragment_and_always_a_path() {
         format!("http://127.0.0.1:{web}/#top"),
     ] {
         let url = Url::parse(&url).unwrap();
-        fetch(&addr, &url).expect("fetch failed");
+        fetch(&addr, &Request::get(&url)).expect("fetch failed");
     }
 
     let seen = seen.lock().unwrap().clone();
@@ -199,10 +264,11 @@ fn a_latin1_field_value_and_a_folded_field_arrive_whole() {
     let relay = start_relay(relay_port, &[web]);
 
     let url = Url::parse(&format!("http://127.0.0.1:{web}/")).unwrap();
-    let response = fetch(&format!("127.0.0.1:{relay_port}"), &url).expect("fetch failed");
+    let mut response =
+        fetch(&format!("127.0.0.1:{relay_port}"), &Request::get(&url)).expect("fetch failed");
 
     assert_eq!(200, response.status);
-    assert_eq!(b"hello world", &response.body[..]);
+    assert_eq!(b"hello world", &slurp(&mut response)[..]);
     assert_eq!(Some("one two"), response.header("x-note"));
     assert!(
         response
@@ -239,14 +305,15 @@ fn a_gzip_body_comes_back_with_a_head_that_describes_it() {
     let relay = start_relay(relay_port, &[web]);
 
     let url = Url::parse(&format!("http://127.0.0.1:{web}/")).unwrap();
-    let response = fetch(&format!("127.0.0.1:{relay_port}"), &url).expect("fetch failed");
+    let mut response =
+        fetch(&format!("127.0.0.1:{relay_port}"), &Request::get(&url)).expect("fetch failed");
 
-    assert_eq!(b"hello world", &response.body[..]);
+    assert_eq!(b"hello world", &slurp(&mut response)[..]);
     assert_eq!(None, response.header("content-encoding"));
     assert_eq!(
-        Some(response.body.len().to_string()),
-        response.header("content-length").map(str::to_string),
-        "the declared length must describe the bytes the caller holds"
+        None,
+        response.header("content-length"),
+        "a decoded length is not knowable before the body is decoded"
     );
 
     stop(relay);
@@ -268,10 +335,11 @@ fn an_interim_response_is_skipped_for_the_real_one() {
     let relay = start_relay(relay_port, &[web]);
 
     let url = Url::parse(&format!("http://127.0.0.1:{web}/")).unwrap();
-    let response = fetch(&format!("127.0.0.1:{relay_port}"), &url).expect("fetch failed");
+    let mut response =
+        fetch(&format!("127.0.0.1:{relay_port}"), &Request::get(&url)).expect("fetch failed");
 
     assert_eq!(200, response.status);
-    assert_eq!(b"hello world", &response.body[..]);
+    assert_eq!(b"hello world", &slurp(&mut response)[..]);
     assert_eq!(None, response.header("link"));
 
     stop(relay);
@@ -292,10 +360,11 @@ fn follows_a_redirect() {
     let relay = start_relay(relay_port, &[web]);
 
     let url = Url::parse(&format!("http://127.0.0.1:{web}/old")).unwrap();
-    let response = fetch(&format!("127.0.0.1:{relay_port}"), &url).expect("fetch failed");
+    let mut response =
+        fetch(&format!("127.0.0.1:{relay_port}"), &Request::get(&url)).expect("fetch failed");
 
     assert_eq!(200, response.status);
-    assert_eq!(b"moved", &response.body[..]);
+    assert_eq!(b"moved", &slurp(&mut response)[..]);
 
     stop(relay);
     server.join().unwrap();
@@ -320,10 +389,11 @@ fn a_protocol_relative_redirect_goes_to_the_host_it_names() {
     let relay = start_relay(relay_port, &[first, second]);
 
     let url = Url::parse(&format!("http://127.0.0.1:{first}/old")).unwrap();
-    let response = fetch(&format!("127.0.0.1:{relay_port}"), &url).expect("fetch failed");
+    let mut response =
+        fetch(&format!("127.0.0.1:{relay_port}"), &Request::get(&url)).expect("fetch failed");
 
     assert_eq!(200, response.status);
-    assert_eq!(b"other", &response.body[..]);
+    assert_eq!(b"other", &slurp(&mut response)[..]);
 
     stop(relay);
     redirecting.join().unwrap();
@@ -353,11 +423,16 @@ fn the_command_prints_the_url_it_finally_fetched() {
         .output()
         .expect("could not run the binary");
 
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(
         Some(format!("http://127.0.0.1:{web}/new 200 OK").as_str()),
-        stdout.lines().next(),
-        "{stdout}"
+        stderr.lines().next(),
+        "{stderr}"
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "without --body nothing may reach stdout: {:?}",
+        String::from_utf8_lossy(&out.stdout)
     );
 
     stop(relay);
@@ -378,9 +453,11 @@ fn a_truncated_body_is_an_error_not_a_short_read() {
     let relay = start_relay(relay_port, &[web]);
 
     let url = Url::parse(&format!("http://127.0.0.1:{web}/")).unwrap();
-    let result = fetch(&format!("127.0.0.1:{relay_port}"), &url);
-
-    assert!(result.is_err(), "a short body must not look complete");
+    let mut response = fetch(&format!("127.0.0.1:{relay_port}"), &Request::get(&url))
+        .expect("the head arrives before the body does");
+    let err = slurp_err(&mut response);
+    assert_eq!(io::ErrorKind::UnexpectedEof, err.kind(), "{err}");
+    assert!(err.to_string().contains("content-length"), "{err}");
 
     stop(relay);
     server.join().unwrap();
@@ -401,9 +478,9 @@ fn a_truncated_chunked_body_is_an_error_not_a_short_read() {
     let relay = start_relay(relay_port, &[web]);
 
     let url = Url::parse(&format!("http://127.0.0.1:{web}/")).unwrap();
-    let result = fetch(&format!("127.0.0.1:{relay_port}"), &url);
-
-    let err = result.expect_err("a truncated chunked body must not look complete");
+    let mut response = fetch(&format!("127.0.0.1:{relay_port}"), &Request::get(&url))
+        .expect("the head arrives before the body does");
+    let err = slurp_err(&mut response);
     assert!(
         err.to_string().contains("before the final chunk"),
         "unexpected error: {err}"
@@ -428,9 +505,10 @@ fn a_chunked_body_arrives_whole() {
     let relay = start_relay(relay_port, &[web]);
 
     let url = Url::parse(&format!("http://127.0.0.1:{web}/")).unwrap();
-    let response = fetch(&format!("127.0.0.1:{relay_port}"), &url).expect("fetch failed");
+    let mut response =
+        fetch(&format!("127.0.0.1:{relay_port}"), &Request::get(&url)).expect("fetch failed");
 
-    assert_eq!(b"hello world", &response.body[..]);
+    assert_eq!(b"hello world", &slurp(&mut response)[..]);
 
     stop(relay);
     server.join().unwrap();
@@ -456,7 +534,11 @@ fn a_body_over_the_limit_is_an_error_until_the_caller_raises_it() {
         max_body: 8,
         ..Limits::default()
     };
-    let refused = fetch_with(&format!("127.0.0.1:{relay_port}"), &url, tight);
+    let refused = fetch_with(
+        &format!("127.0.0.1:{relay_port}"),
+        &Request::get(&url),
+        tight,
+    );
     assert!(
         refused.is_err(),
         "a body past the limit must not be returned"
@@ -466,9 +548,13 @@ fn a_body_over_the_limit_is_an_error_until_the_caller_raises_it() {
         max_body: 11,
         ..Limits::default()
     };
-    let response = fetch_with(&format!("127.0.0.1:{relay_port}"), &url, raised)
-        .expect("the raised limit should allow the body");
-    assert_eq!(b"hello world", &response.body[..]);
+    let mut response = fetch_with(
+        &format!("127.0.0.1:{relay_port}"),
+        &Request::get(&url),
+        raised,
+    )
+    .expect("the raised limit should allow the body");
+    assert_eq!(b"hello world", &slurp(&mut response)[..]);
 
     stop(relay);
     server.join().unwrap();
@@ -503,8 +589,12 @@ fn a_stalled_origin_times_out_instead_of_hanging() {
     };
 
     let start = Instant::now();
-    let err = fetch_with_options(&format!("127.0.0.1:{relay_port}"), &url, &options)
-        .expect_err("a silent origin must not look like a response");
+    let err = fetch_with_options(
+        &format!("127.0.0.1:{relay_port}"),
+        &Request::get(&url),
+        &options,
+    )
+    .expect_err("a silent origin must not look like a response");
     let elapsed = start.elapsed();
 
     assert_eq!(io::ErrorKind::TimedOut, err.kind(), "{err}");
@@ -530,8 +620,12 @@ fn a_relay_that_never_answers_the_upgrade_times_out_at_connect() {
     };
 
     let start = Instant::now();
-    let err = fetch_with_options(&format!("127.0.0.1:{relay_port}"), &url, &options)
-        .expect_err("a relay that accepts and says nothing must not be waited on");
+    let err = fetch_with_options(
+        &format!("127.0.0.1:{relay_port}"),
+        &Request::get(&url),
+        &options,
+    )
+    .expect_err("a relay that accepts and says nothing must not be waited on");
     let elapsed = start.elapsed();
 
     assert_eq!(io::ErrorKind::TimedOut, err.kind(), "{err}");
@@ -558,8 +652,12 @@ fn the_whole_fetch_is_bounded_even_when_each_stage_is_not() {
     };
 
     let start = Instant::now();
-    let err = fetch_with_options(&format!("127.0.0.1:{relay_port}"), &url, &options)
-        .expect_err("the whole fetch has a deadline of its own");
+    let err = fetch_with_options(
+        &format!("127.0.0.1:{relay_port}"),
+        &Request::get(&url),
+        &options,
+    )
+    .expect_err("the whole fetch has a deadline of its own");
     let elapsed = start.elapsed();
 
     assert_eq!(io::ErrorKind::TimedOut, err.kind(), "{err}");
@@ -660,11 +758,15 @@ fn fetches_an_https_body_through_the_relay() {
         roots: vec![fixture.root],
         ..Options::default()
     };
-    let response = fetch_with_options(&format!("127.0.0.1:{relay_port}"), &url, &options)
-        .expect("fetch failed");
+    let mut response = fetch_with_options(
+        &format!("127.0.0.1:{relay_port}"),
+        &Request::get(&url),
+        &options,
+    )
+    .expect("fetch failed");
 
     assert_eq!(200, response.status);
-    assert_eq!(b"hello world", &response.body[..]);
+    assert_eq!(b"hello world", &slurp(&mut response)[..]);
     assert_eq!("https", response.url.scheme);
     assert!(
         response.timings.tls > Duration::ZERO,
@@ -692,7 +794,7 @@ fn a_certificate_no_trust_store_holds_fails_at_the_tls_stage() {
     let url = Url::parse(&format!("https://127.0.0.1:{web}/")).unwrap();
     let err = fetch_with_options(
         &format!("127.0.0.1:{relay_port}"),
-        &url,
+        &Request::get(&url),
         &Options::default(),
     )
     .expect_err("an untrusted certificate must not produce a response");
@@ -722,9 +824,212 @@ fn a_certificate_for_another_name_fails_even_though_its_root_is_trusted() {
         roots: vec![fixture.root],
         ..Options::default()
     };
-    let err = fetch_with_options(&format!("127.0.0.1:{relay_port}"), &url, &options)
-        .expect_err("a certificate for another name must not be accepted");
+    let err = fetch_with_options(
+        &format!("127.0.0.1:{relay_port}"),
+        &Request::get(&url),
+        &options,
+    )
+    .expect_err("a certificate for another name must not be accepted");
     assert!(err.to_string().starts_with("tls:"), "{err}");
+
+    stop(relay);
+    server.join().unwrap();
+}
+
+#[test]
+fn the_first_byte_of_a_body_arrives_before_the_last() {
+    // The property the crate promises and nothing tested: a body is read as it
+    // arrives, so an origin that is still writing cannot hold the first byte
+    // back until the last one lands.
+    let web = free_port();
+    let relay_port = free_port();
+    serve_slowly(
+        web,
+        b"HTTP/1.1 200 OK\r\ncontent-length: 11\r\nconnection: close\r\n\r\nhello",
+        b" world",
+        Duration::from_millis(600),
+    );
+    let relay = start_relay(relay_port, &[web]);
+    let url = Url::parse(&format!("http://127.0.0.1:{web}/")).unwrap();
+
+    let start = Instant::now();
+    let mut response =
+        fetch(&format!("127.0.0.1:{relay_port}"), &Request::get(&url)).expect("fetch failed");
+    let mut first = [0u8; 5];
+    response
+        .body
+        .read_exact(&mut first)
+        .expect("the first bytes must arrive before the last");
+    let first_at = start.elapsed();
+    let rest = slurp(&mut response);
+    let last_at = start.elapsed();
+
+    assert_eq!(b"hello", &first);
+    assert_eq!(b" world", &rest[..]);
+    assert!(
+        first_at < Duration::from_millis(500),
+        "the first bytes were not streamed: {first_at:?}"
+    );
+    assert!(
+        last_at >= Duration::from_millis(500),
+        "the last bytes did not wait for the origin: {last_at:?}"
+    );
+    assert!(
+        first_at + Duration::from_millis(200) < last_at,
+        "first byte at {first_at:?}, last at {last_at:?}"
+    );
+
+    stop(relay);
+}
+
+#[test]
+fn a_range_request_reaches_the_origin_and_a_206_comes_back() {
+    let web = free_port();
+    let relay_port = free_port();
+    let (server, seen) = serve_capturing_heads(
+        web,
+        vec![
+            "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 0-4/11\r\n\
+             content-length: 5\r\nconnection: close\r\n\r\nhello"
+                .to_string(),
+        ],
+    );
+    let relay = start_relay(relay_port, &[web]);
+    let url = Url::parse(&format!("http://127.0.0.1:{web}/big.bin")).unwrap();
+
+    let mut response = fetch(
+        &format!("127.0.0.1:{relay_port}"),
+        &Request::get(&url).range(0, Some(4)),
+    )
+    .expect("fetch failed");
+
+    assert_eq!(206, response.status);
+    assert_eq!(Some("bytes 0-4/11"), response.header("content-range"));
+    assert_eq!(b"hello", &slurp(&mut response)[..]);
+
+    let heads = seen.lock().unwrap().clone();
+    assert_eq!(1, heads.len(), "{heads:?}");
+    assert!(
+        heads[0].contains("Range: bytes=0-4\r\n"),
+        "the range never reached the origin: {}",
+        heads[0]
+    );
+
+    stop(relay);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_header_the_caller_sets_reaches_the_wire() {
+    let web = free_port();
+    let relay_port = free_port();
+    let (server, seen) = serve_capturing_heads(
+        web,
+        vec!["HTTP/1.1 304 Not Modified\r\ncontent-length: 0\r\n\r\n".to_string()],
+    );
+    let relay = start_relay(relay_port, &[web]);
+    let url = Url::parse(&format!("http://127.0.0.1:{web}/page")).unwrap();
+
+    let request = Request::get(&url)
+        .header("Host", "vhost.test")
+        .header("If-None-Match", "\"abc\"");
+    let mut response = fetch(&format!("127.0.0.1:{relay_port}"), &request).expect("fetch failed");
+
+    assert_eq!(304, response.status);
+    // A `304` carries no body however its head is written.
+    assert_eq!(b"", &slurp(&mut response)[..]);
+
+    let heads = seen.lock().unwrap().clone();
+    assert_eq!(1, heads.len(), "{heads:?}");
+    assert!(
+        heads[0].contains("Host: vhost.test\r\n"),
+        "the host the caller set was not sent: {}",
+        heads[0]
+    );
+    assert!(
+        !heads[0].contains(&format!("Host: 127.0.0.1:{web}")),
+        "the url's host was sent as well: {}",
+        heads[0]
+    );
+    assert!(
+        heads[0].contains("If-None-Match: \"abc\"\r\n"),
+        "the conditional header was not sent: {}",
+        heads[0]
+    );
+
+    stop(relay);
+    server.join().unwrap();
+}
+
+#[test]
+fn the_command_streams_the_body_as_it_arrives() {
+    // `--body` writes bytes, not a finished body: the first ones must be
+    // readable while the origin is still writing the last ones.
+    let web = free_port();
+    let relay_port = free_port();
+    serve_slowly(
+        web,
+        b"HTTP/1.1 200 OK\r\ncontent-length: 11\r\nconnection: close\r\n\r\nhello",
+        b" world",
+        Duration::from_millis(1000),
+    );
+    let relay = start_relay(relay_port, &[web]);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_wayfarer"))
+        .args([
+            "fetch",
+            &format!("http://127.0.0.1:{web}/"),
+            "--relay",
+            &format!("127.0.0.1:{relay_port}"),
+            "--body",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("could not run the binary");
+
+    let mut out = child.stdout.take().expect("a piped stdout");
+    let start = Instant::now();
+    let mut first = [0u8; 5];
+    out.read_exact(&mut first)
+        .expect("the body must reach stdout as it arrives");
+    let first_at = start.elapsed();
+    let mut rest = Vec::new();
+    out.read_to_end(&mut rest).expect("the rest of the body");
+
+    let status = child.wait().expect("the command must exit");
+    assert!(status.success(), "{status:?}");
+    assert_eq!(b"hello", &first);
+    assert_eq!(b" world", &rest[..]);
+    assert!(
+        first_at < Duration::from_millis(700),
+        "--body did not stream: {first_at:?}"
+    );
+
+    stop(relay);
+}
+
+#[test]
+fn a_transfer_encoding_header_in_any_case_is_decoded() {
+    // `Transfer-Encoding: Chunked` is the same field value as `chunked`, and
+    // reading a chunked body as read-until-close would hand the caller the chunk
+    // framing itself.
+    let web = free_port();
+    let relay_port = free_port();
+    let server = serve(
+        web,
+        vec![
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\nconnection: close\r\n\r\n\
+             5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+                .to_string(),
+        ],
+    );
+    let relay = start_relay(relay_port, &[web]);
+    let url = Url::parse(&format!("http://127.0.0.1:{web}/")).unwrap();
+
+    let mut response =
+        fetch(&format!("127.0.0.1:{relay_port}"), &Request::get(&url)).expect("fetch failed");
+    assert_eq!(b"hello world", &slurp(&mut response)[..]);
 
     stop(relay);
     server.join().unwrap();

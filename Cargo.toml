@@ -1,6 +1,6 @@
 [package]
 name = "wayfarer-http"
-version = "1.2.0"
+version = "2.0.0"
 edition = "2021"
 description = "HTTP/1.1 and TLS over WTP: the HTTP/HTTPS layer of a Wayfarer proxy"
 license = "AGPL-3.0-only"

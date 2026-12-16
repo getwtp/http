@@ -1,5 +1,67 @@
 # Changelog
 
+## 2.0.0 — 2026-12-16
+
+A major release because the public API was too narrow to be a library: there was
+no body to stream and no request to shape. Both breaks ship together because they
+are the same defect, and nothing in the organisation consumes `wayfarer-http` as
+a library yet, so breaking once now is free and breaking twice would leave a
+release that streams but cannot ask for a range.
+
+- **Breaking:** `Response.body` is a `Body`, not a `Vec<u8>`. `Body` implements
+  `Read` and decodes chunk framing and a `gzip` content coding lazily, so a fetch
+  returns as soon as the response head does and the caller reads the body as it
+  arrives. Migration: `let mut body = Vec::new(); response.body.read_to_end(&mut
+  body)?;` replaces `response.body`, and a truncated body is now an error from
+  that read instead of from `fetch` — either way it is an error, never a short
+  body.
+- **Breaking:** `fetch`, `fetch_with` and `fetch_with_options` take a `&Request`
+  instead of a `&Url`, and the command's status line and headers moved from
+  stdout to stderr. Migration: `Request::get(&url)` is the old call, `.header`
+  and `.range` are the new capability, and a script that parsed the summary from
+  stdout now reads stderr — which is what makes `--body` pipeable.
+- **Streaming has a test that measures it.** An origin writes half a body, waits
+  600 ms and writes the rest; the client asserts the first five bytes arrived in
+  under 500 ms and the last ones only after the origin's pause, from real
+  timings. A second case runs the command with `--body` and reads its stdout
+  while the origin is still writing, which is the property `docs/v1-scope.md`
+  gates `wayfarer fetch` on and that nothing tested before.
+- `Request` carries the fields to send, and a field the caller sets replaces the
+  default of that name instead of repeating it: `Host`, `User-Agent`, `Accept`,
+  `Accept-Encoding` and `Connection` are all overridable, and
+  `Request::range(from, to)` sets `Range: bytes=from-to` (`bytes=from-` without a
+  `to`). A name that is not a token, or a value carrying a line break, is
+  `InvalidInput` when the request is built, so a caller cannot write a second
+  request into this one. Redirects carry the fields to every hop.
+- `wayfarer fetch` grows `--header "name: value"` and `--range <spec>` (accepting
+  `0-1023`, `512-`, `-256`, or a whole `bytes=...`), and `--body` streams to
+  stdout as bytes arrive instead of writing a finished body. Stdout carries the
+  body and nothing else; the status line, the headers and the timings go to
+  stderr, a failed fetch writes nothing to stdout, and a body that fails halfway
+  exits non-zero after saying so on stderr.
+- A `Transfer-Encoding` field value is matched case-insensitively, so
+  `Chunked` is decoded rather than handed to the caller as the body's own framing.
+- A chunk header claiming sixteen terabytes no longer sizes an allocation: the
+  chunk is streamed and the body limit stops it. The `max_body` limit is charged
+  as the caller reads, so a body that is never read is never paid for, a body
+  that ends exactly at the limit is an end rather than an error, and a gzip bomb
+  is refused after decoding rather than before the read.
+- `204` and `304` responses carry no body however their head is written: a
+  `content-length` there describes the resource, not the bytes the response
+  carries, and reading it used to wait for bytes that never come.
+- A `gzip` body comes back with a head that describes it: `content-encoding` is
+  removed and `content-length` is now removed too, because a decoded length is
+  not knowable before the body is decoded. `1.2.0` rewrote the length to the
+  decoded one, which it could do only by buffering the whole body.
+- `Response.timings` stops at the head, where the crate's work now stops:
+  `connect`, `tls`, `ttfb` (request sent to head) and `total` (the whole fetch to
+  the head, redirects included). Body time is the caller's, and the caller is the
+  one measuring it.
+- Every end-to-end case that asserted a body reads it through `Read`, and the two
+  truncation cases assert the error on the read — the error story is unchanged,
+  only where it surfaces. `wtp` stays pinned at `v1.3.0`; nothing in this release
+  needs a newer wire core.
+
 ## 1.2.0 — 2026-12-15
 
 A minor release because there is new public API: `Limits`, `Options` carrying
