@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The request target is always origin-form: `Url::parse` splits the authority,
+  path and query explicitly and drops the fragment before either is chosen, so
+  `https://example.com/#frag` requests `/` instead of `/#frag`, a fragment
+  directly after the authority is not a path, and a query on a bare authority
+  is `/?q` rather than `?q`. An end-to-end case asserts the request line the
+  origin receives.
 - `wayfarer fetch` rejects an option it does not know and a second URL
   instead of taking either as the URL, `--help` exits 0, and the summary line
   prints the URL the body came from after redirects. `Response` carries that

@@ -7,7 +7,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -55,6 +55,29 @@ fn serve_bytes(port: u16, responses: Vec<Vec<u8>>) -> thread::JoinHandle<()> {
 fn stop(mut relay: Child) {
     let _ = relay.kill();
     let _ = relay.wait();
+}
+
+/// `serve`, keeping the request line of every connection it answers.
+fn serve_capturing(
+    port: u16,
+    responses: Vec<String>,
+) -> (thread::JoinHandle<()>, Arc<Mutex<Vec<String>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let requests = Arc::clone(&seen);
+    let handle = thread::spawn(move || {
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        for response in responses {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = socket.read(&mut buf).unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]).to_string();
+            let line = head.lines().next().unwrap_or_default().to_string();
+            requests.lock().unwrap().push(line);
+            socket.write_all(response.as_bytes()).unwrap();
+            socket.flush().unwrap();
+        }
+    });
+    (handle, seen)
 }
 
 fn relay_path() -> PathBuf {
@@ -121,6 +144,39 @@ fn fetches_a_plain_http_body_through_the_relay() {
 
     assert_eq!(200, response.status);
     assert_eq!(b"hello world", &response.body[..]);
+
+    stop(relay);
+    server.join().unwrap();
+}
+
+#[test]
+fn the_request_line_carries_no_fragment_and_always_a_path() {
+    let web = free_port();
+    let relay_port = free_port();
+    let ok = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nhi".to_string();
+    let (server, seen) = serve_capturing(web, vec![ok; 3]);
+    let relay = start_relay(relay_port, &[web]);
+    let addr = format!("127.0.0.1:{relay_port}");
+
+    for url in [
+        format!("http://127.0.0.1:{web}/a?b=1#c"),
+        format!("http://127.0.0.1:{web}?q=1"),
+        format!("http://127.0.0.1:{web}/#top"),
+    ] {
+        let url = Url::parse(&url).unwrap();
+        fetch(&addr, &url).expect("fetch failed");
+    }
+
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        [
+            "GET /a?b=1 HTTP/1.1",
+            "GET /?q=1 HTTP/1.1",
+            "GET / HTTP/1.1"
+        ],
+        "a fragment reached the wire, or a query lost its path"
+    );
 
     stop(relay);
     server.join().unwrap();

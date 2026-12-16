@@ -19,24 +19,21 @@ impl Url {
         }
 
         let default_port = if scheme == "https" { 443 } else { 80 };
-        let split = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        // A fragment names a place in a document, not on the wire, so it is
+        // dropped before anything else: `#top` is not part of the target.
+        let rest = match rest.split_once('#') {
+            Some((before, _)) => before,
+            None => rest,
+        };
+        let split = rest.find(['/', '?']).unwrap_or(rest.len());
         let authority = &rest[..split];
-        let path = if split == rest.len() {
-            "/".to_string()
-        } else {
-            let tail = &rest[split..];
-            // A request carries no fragment: it names a place in a document
-            // rather than on the wire, so `#top` is dropped instead of becoming
-            // a path.
-            let target = match tail.split_once('#') {
-                Some((before, _)) => before,
-                None => tail,
-            };
-            if target.starts_with('/') {
-                target.to_string()
-            } else {
-                format!("/{target}")
-            }
+        let (path, query) = split_query(&rest[split..]);
+        let path = if path.is_empty() { "/" } else { path };
+        // A request target is origin-form: it starts with a path, so a query on
+        // a bare authority is `/?q` and never `?q`, which no server accepts.
+        let path = match query {
+            Some(query) => format!("{path}?{query}"),
+            None => path.to_string(),
         };
 
         let (host, port) = match authority.rsplit_once(':') {
@@ -78,6 +75,15 @@ impl std::fmt::Display for Url {
     }
 }
 
+/// Splits an origin-form target into its path and query, keeping a query that is
+/// present but empty (`/a?`).
+fn split_query(target: &str) -> (&str, Option<&str>) {
+    match target.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (target, None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,6 +113,22 @@ mod tests {
         assert_eq!(Url::parse("https://example.com/#top").unwrap().path, "/");
         assert_eq!(Url::parse("https://example.com#top").unwrap().path, "/");
         assert_eq!(Url::parse("https://example.com?x=1").unwrap().path, "/?x=1");
+    }
+
+    #[test]
+    fn a_request_target_always_begins_with_a_path() {
+        // The request line carries `path` as its target, so each of these has to
+        // be origin-form: no fragment, and never a bare `?query`.
+        for (url, target) in [
+            ("https://example.com/a?b=1#c", "/a?b=1"),
+            ("https://example.com/#frag", "/"),
+            ("https://example.com#x", "/"),
+            ("http://example.com?q=1", "/?q=1"),
+            ("http://example.com", "/"),
+            ("http://example.com/a?", "/a?"),
+        ] {
+            assert_eq!(Url::parse(url).unwrap().path, target, "{url}");
+        }
     }
 
     #[test]
