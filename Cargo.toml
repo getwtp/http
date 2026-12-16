@@ -24,3 +24,8 @@ flate2 = "1"
 
 [dev-dependencies]
 flate2 = "1"
+# The TLS end-to-end case serves https from a fixture certificate minted at test
+# time, rather than a committed one that expires, and needs the server half of
+# rustls with the same provider the client uses.
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

@@ -79,6 +79,11 @@ let response = fetch_with_options("127.0.0.1:8081", &url, &patient)?;
 
 ## Consuming it
 
+`Options.roots` adds DER-encoded trust anchors to the webpki set, for a private
+CA rather than a public one. Nothing else about TLS is configurable yet: the
+handshake is made for the URL's host and a certificate that does not chain to a
+trusted root fails at the `tls` stage.
+
 As a library: `wayfarer_http::{fetch, fetch_with, fetch_with_options, Limits,
 Options, Timeouts, Url}`. As a command: `wayfarer fetch <url>` — the binary keeps
 the product's name, the crate is named for what it is. `wayfarer fetch

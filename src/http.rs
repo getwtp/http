@@ -70,6 +70,9 @@ impl Default for Limits {
 pub struct Options {
     pub limits: Limits,
     pub timeouts: Timeouts,
+    /// DER-encoded roots to trust in addition to the webpki set: a private CA,
+    /// or a fixture certificate in a test.
+    pub roots: Vec<Vec<u8>>,
 }
 
 /// Most bytes of one chunk-size line, extensions included.
@@ -311,7 +314,7 @@ fn fetch_once(
     let stream = if url.scheme == "https" {
         let handshake = options.timeouts.tls.min(deadline.remaining()?);
         Transport::Tls(Box::new(stage(
-            tls::connect(sock, &url.host, handshake),
+            tls::connect(sock, &url.host, &options.roots, handshake),
             "tls",
         )?))
     } else {

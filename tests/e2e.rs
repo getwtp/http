@@ -11,6 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use wayfarer_http::{fetch, fetch_with, fetch_with_options, Limits, Options, Timeouts, Url};
 
 fn free_port() -> u16 {
@@ -564,4 +567,165 @@ fn the_whole_fetch_is_bounded_even_when_each_stage_is_not() {
 
     stop(relay);
     drop(server);
+}
+
+/// A private root and a leaf certificate for `name`, with the leaf's key. Minted
+/// at test time rather than committed, so it never expires in the tree: the
+/// client trusts the root because the test hands it over, not because it is in
+/// the webpki set.
+struct Fixture {
+    root: Vec<u8>,
+    leaf: Vec<u8>,
+    key: Vec<u8>,
+}
+
+fn fixture_certificate(name: &str) -> Fixture {
+    let mut root_params = CertificateParams::new(Vec::new()).unwrap();
+    root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    root_params
+        .distinguished_name
+        .push(DnType::CommonName, "wayfarer test root");
+    let root_key = KeyPair::generate().unwrap();
+    let root = root_params.self_signed(&root_key).unwrap();
+
+    let mut params = CertificateParams::new(vec![name.to_string()]).unwrap();
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    params
+        .distinguished_name
+        .push(DnType::CommonName, name.to_string());
+    let key = KeyPair::generate().unwrap();
+    let leaf = params.signed_by(&key, &root, &root_key).unwrap();
+
+    Fixture {
+        root: root.der().to_vec(),
+        leaf: leaf.der().to_vec(),
+        key: key.serialize_der(),
+    }
+}
+
+/// Serves `responses` over TLS, one per connection, then exits the thread.
+#[allow(deprecated)] // `builder` is the only spelling without naming a provider twice.
+fn serve_tls(
+    port: u16,
+    cert: Vec<u8>,
+    key: Vec<u8>,
+    responses: Vec<String>,
+) -> thread::JoinHandle<()> {
+    let config = Arc::new(
+        ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(cert)],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
+            )
+            .expect("the fixture certificate must be usable by rustls"),
+    );
+    thread::spawn(move || {
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        for response in responses {
+            let (tcp, _) = listener.accept().unwrap();
+            let conn = ServerConnection::new(Arc::clone(&config)).unwrap();
+            let mut tls = StreamOwned::new(conn, tcp);
+            let mut buf = [0u8; 4096];
+            let _ = tls.read(&mut buf);
+            // A handshake the client refused leaves this connection broken, and
+            // the cases below mean to see that rather than a panic here.
+            let _ = tls.write_all(response.as_bytes());
+            let _ = tls.flush();
+            let _ = tls.sock.shutdown(std::net::Shutdown::Write);
+        }
+    })
+}
+
+#[test]
+fn fetches_an_https_body_through_the_relay() {
+    // The 1.1.0 release was the one where https worked; before this case no
+    // test ran the handshake at all.
+    let fixture = fixture_certificate("127.0.0.1");
+    let web = free_port();
+    let relay_port = free_port();
+    let server = serve_tls(
+        web,
+        fixture.leaf,
+        fixture.key,
+        vec![
+            "HTTP/1.1 200 OK\r\ncontent-length: 11\r\nconnection: close\r\n\r\nhello world"
+                .to_string(),
+        ],
+    );
+    let relay = start_relay(relay_port, &[web]);
+
+    let url = Url::parse(&format!("https://127.0.0.1:{web}/")).unwrap();
+    let options = Options {
+        roots: vec![fixture.root],
+        ..Options::default()
+    };
+    let response = fetch_with_options(&format!("127.0.0.1:{relay_port}"), &url, &options)
+        .expect("fetch failed");
+
+    assert_eq!(200, response.status);
+    assert_eq!(b"hello world", &response.body[..]);
+    assert_eq!("https", response.url.scheme);
+    assert!(
+        response.timings.tls > Duration::ZERO,
+        "the handshake must be timed: {:?}",
+        response.timings
+    );
+
+    stop(relay);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_certificate_no_trust_store_holds_fails_at_the_tls_stage() {
+    let fixture = fixture_certificate("127.0.0.1");
+    let web = free_port();
+    let relay_port = free_port();
+    let server = serve_tls(
+        web,
+        fixture.leaf,
+        fixture.key,
+        vec!["HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nhi".to_string()],
+    );
+    let relay = start_relay(relay_port, &[web]);
+
+    let url = Url::parse(&format!("https://127.0.0.1:{web}/")).unwrap();
+    let err = fetch_with_options(
+        &format!("127.0.0.1:{relay_port}"),
+        &url,
+        &Options::default(),
+    )
+    .expect_err("an untrusted certificate must not produce a response");
+    assert!(err.to_string().starts_with("tls:"), "{err}");
+
+    stop(relay);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_certificate_for_another_name_fails_even_though_its_root_is_trusted() {
+    // The handshake is made for the URL's host, so this proves the name is
+    // checked rather than the chain alone.
+    let fixture = fixture_certificate("other.test");
+    let web = free_port();
+    let relay_port = free_port();
+    let server = serve_tls(
+        web,
+        fixture.leaf,
+        fixture.key,
+        vec!["HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nhi".to_string()],
+    );
+    let relay = start_relay(relay_port, &[web]);
+
+    let url = Url::parse(&format!("https://127.0.0.1:{web}/")).unwrap();
+    let options = Options {
+        roots: vec![fixture.root],
+        ..Options::default()
+    };
+    let err = fetch_with_options(&format!("127.0.0.1:{relay_port}"), &url, &options)
+        .expect_err("a certificate for another name must not be accepted");
+    assert!(err.to_string().starts_with("tls:"), "{err}");
+
+    stop(relay);
+    server.join().unwrap();
 }

@@ -28,6 +28,12 @@
   a hang. `Options` carries the timeouts beside the `Limits`, `fetch` and
   `fetch_with` keep their signatures, `fetch_with_options` takes the policy per
   call, and `wayfarer fetch --timeout <secs>` sets the whole-fetch budget.
+- The TLS path is exercised end to end, which nothing did before: a case serves
+  https from a certificate minted at test time, adds its root through the new
+  `Options::roots`, and asserts the body and a non-zero `timings.tls`; two more
+  cases assert that an untrusted root, and a certificate for another name,
+  fail at the `tls` stage rather than succeeding quietly. `rcgen` and the server
+  half of `rustls` are test-only dependencies, both on `ring` like the client.
 - `wayfarer fetch` rejects an option it does not know and a second URL
   instead of taking either as the URL, `--help` exits 0, and the summary line
   prints the URL the body came from after redirects. `Response` carries that
