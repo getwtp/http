@@ -27,7 +27,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: getwtp/wayfarer
-          ref: v1.1.0
+          ref: v1.2.0
           path: wayfarer
       - uses: actions/setup-node@v4
         with:
