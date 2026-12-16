@@ -15,6 +15,9 @@
   name `ServerName` refuses. The host keeps no brackets; the `Host` header and
   `Display` put them back. A port that is not decimal, and an unbracketed IPv6
   literal, are errors rather than part of the host name.
+- The request head is built by one function and announces
+  `User-Agent: wayfarer/<crate version>`, taken from `CARGO_PKG_VERSION`, so the
+  string follows the release instead of saying `0.1`.
 - `wayfarer fetch` rejects an option it does not know and a second URL
   instead of taking either as the URL, `--help` exits 0, and the summary line
   prints the URL the body came from after redirects. `Response` carries that

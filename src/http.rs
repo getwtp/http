@@ -110,6 +110,18 @@ impl Response {
     }
 }
 
+/// The request this crate sends: one `GET`, no body. The `User-Agent` is built
+/// from the crate's own version, so it cannot drift from `Cargo.toml` again.
+fn request_head(url: &Url) -> String {
+    format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: wayfarer/{}\r\nAccept: */*\r\n\
+         Accept-Encoding: gzip\r\nConnection: close\r\n\r\n",
+        url.path,
+        url.authority(),
+        env!("CARGO_PKG_VERSION"),
+    )
+}
+
 fn stage<T>(r: io::Result<T>, name: &'static str) -> io::Result<T> {
     r.map_err(|e| io::Error::new(e.kind(), format!("{name}: {e}")))
 }
@@ -257,12 +269,7 @@ fn fetch_once(relay: &str, url: &Url, limits: Limits) -> io::Result<Response> {
     let tls_time = tls_start.elapsed();
 
     let mut stream = BufReader::new(stream);
-    let request = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: wayfarer/0.1\r\nAccept: */*\r\n\
-         Accept-Encoding: gzip\r\nConnection: close\r\n\r\n",
-        url.path,
-        url.authority()
-    );
+    let request = request_head(url);
     stream.get_mut().write_all(request.as_bytes())?;
     stream.get_mut().flush()?;
 
@@ -616,6 +623,27 @@ mod tests {
         let mut ttfb = None;
         read_chunked(&mut reader, &mut body, &mut ttfb, Instant::now(), &limits)?;
         Ok(body)
+    }
+
+    #[test]
+    fn the_user_agent_carries_the_crate_version() {
+        let url = Url::parse("http://example.com/a").unwrap();
+        let head = request_head(&url);
+        assert!(
+            head.contains(&format!(
+                "User-Agent: wayfarer/{}\r\n",
+                env!("CARGO_PKG_VERSION")
+            )),
+            "{head}"
+        );
+        assert!(head.starts_with("GET /a HTTP/1.1\r\n"), "{head}");
+        assert!(head.contains("Host: example.com\r\n"), "{head}");
+        // A head is CRLF-terminated; a bare LF is not an HTTP request.
+        assert!(head.ends_with("\r\n\r\n"), "{head:?}");
+        assert!(
+            !head.replace("\r\n", "").contains('\n'),
+            "a bare LF in the request head: {head:?}"
+        );
     }
 
     #[test]
