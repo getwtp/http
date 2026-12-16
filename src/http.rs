@@ -91,6 +91,9 @@ impl Write for Transport {
 
 #[derive(Debug)]
 pub struct Response {
+    /// The URL the body came from: after redirects, the last one followed,
+    /// rather than the one the caller asked for.
+    pub url: Url,
     pub status: u16,
     pub reason: String,
     pub headers: Vec<(String, String)>,
@@ -345,6 +348,7 @@ fn fetch_once(relay: &str, url: &Url, limits: Limits) -> io::Result<Response> {
     }
 
     Ok(Response {
+        url: url.clone(),
         status,
         reason,
         headers,

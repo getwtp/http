@@ -272,6 +272,40 @@ fn a_protocol_relative_redirect_goes_to_the_host_it_names() {
 }
 
 #[test]
+fn the_command_prints_the_url_it_finally_fetched() {
+    let web = free_port();
+    let relay_port = free_port();
+    let server = serve(
+        web,
+        vec![
+            "HTTP/1.1 302 Found\r\nlocation: /new\r\ncontent-length: 0\r\n\r\n".to_string(),
+            "HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\nmoved".to_string(),
+        ],
+    );
+    let relay = start_relay(relay_port, &[web]);
+
+    let out = Command::new(env!("CARGO_BIN_EXE_wayfarer"))
+        .args([
+            "fetch",
+            &format!("http://127.0.0.1:{web}/old"),
+            "--relay",
+            &format!("127.0.0.1:{relay_port}"),
+        ])
+        .output()
+        .expect("could not run the binary");
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        Some(format!("http://127.0.0.1:{web}/new 200 OK").as_str()),
+        stdout.lines().next(),
+        "{stdout}"
+    );
+
+    stop(relay);
+    server.join().unwrap();
+}
+
+#[test]
 fn a_truncated_body_is_an_error_not_a_short_read() {
     let web = free_port();
     let relay_port = free_port();

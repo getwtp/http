@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `wayfarer fetch` rejects an option it does not know and a second URL
+  instead of taking either as the URL, `--help` exits 0, and the summary line
+  prints the URL the body came from after redirects. `Response` carries that
+  URL as `url`, and `Url` implements `Display`.
 - A `Location` header is resolved as RFC 3986 §5.3 resolves one: a
   protocol-relative `//host/path` keeps the scheme and takes the new host, a
   fragment-only or empty reference is the same resource, a query-only reference
