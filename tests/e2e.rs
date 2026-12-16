@@ -77,12 +77,17 @@ fn relay_path() -> PathBuf {
         .unwrap_or_else(|| manifest.join("../wayfarer/relay/src/relay.mjs"))
 }
 
-fn start_relay(port: u16, allow_port: u16) -> Child {
+fn start_relay(port: u16, allow_ports: &[u16]) -> Child {
+    let ports = allow_ports
+        .iter()
+        .map(u16::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
     let mut child = Command::new("node")
         .arg(relay_path())
         .arg(port.to_string())
         .arg("--allow-private")
-        .arg(format!("--ports={allow_port}"))
+        .arg(format!("--ports={ports}"))
         .spawn()
         .expect("could not start the relay");
 
@@ -109,7 +114,7 @@ fn fetches_a_plain_http_body_through_the_relay() {
                 .to_string(),
         ],
     );
-    let relay = start_relay(relay_port, web);
+    let relay = start_relay(relay_port, &[web]);
 
     let url = Url::parse(&format!("http://127.0.0.1:{web}/")).unwrap();
     let response = fetch(&format!("127.0.0.1:{relay_port}"), &url).expect("fetch failed");
@@ -132,7 +137,7 @@ fn a_latin1_field_value_and_a_folded_field_arrive_whole() {
     response
         .extend_from_slice(b".txt\"\r\ncontent-length: 11\r\nconnection: close\r\n\r\nhello world");
     let server = serve_bytes(web, vec![response]);
-    let relay = start_relay(relay_port, web);
+    let relay = start_relay(relay_port, &[web]);
 
     let url = Url::parse(&format!("http://127.0.0.1:{web}/")).unwrap();
     let response = fetch(&format!("127.0.0.1:{relay_port}"), &url).expect("fetch failed");
@@ -172,7 +177,7 @@ fn a_gzip_body_comes_back_with_a_head_that_describes_it() {
     .into_bytes();
     response.extend_from_slice(&compressed);
     let server = serve_bytes(web, vec![response]);
-    let relay = start_relay(relay_port, web);
+    let relay = start_relay(relay_port, &[web]);
 
     let url = Url::parse(&format!("http://127.0.0.1:{web}/")).unwrap();
     let response = fetch(&format!("127.0.0.1:{relay_port}"), &url).expect("fetch failed");
@@ -201,7 +206,7 @@ fn an_interim_response_is_skipped_for_the_real_one() {
                 .to_string(),
         ],
     );
-    let relay = start_relay(relay_port, web);
+    let relay = start_relay(relay_port, &[web]);
 
     let url = Url::parse(&format!("http://127.0.0.1:{web}/")).unwrap();
     let response = fetch(&format!("127.0.0.1:{relay_port}"), &url).expect("fetch failed");
@@ -225,7 +230,7 @@ fn follows_a_redirect() {
             "HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\nmoved".to_string(),
         ],
     );
-    let relay = start_relay(relay_port, web);
+    let relay = start_relay(relay_port, &[web]);
 
     let url = Url::parse(&format!("http://127.0.0.1:{web}/old")).unwrap();
     let response = fetch(&format!("127.0.0.1:{relay_port}"), &url).expect("fetch failed");
@@ -235,6 +240,35 @@ fn follows_a_redirect() {
 
     stop(relay);
     server.join().unwrap();
+}
+
+#[test]
+fn a_protocol_relative_redirect_goes_to_the_host_it_names() {
+    let first = free_port();
+    let second = free_port();
+    let relay_port = free_port();
+    let redirecting = serve(
+        first,
+        vec![format!(
+            "HTTP/1.1 302 Found\r\nlocation: //127.0.0.1:{second}/next\r\n\
+             content-length: 0\r\n\r\n"
+        )],
+    );
+    let target = serve(
+        second,
+        vec!["HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\nother".to_string()],
+    );
+    let relay = start_relay(relay_port, &[first, second]);
+
+    let url = Url::parse(&format!("http://127.0.0.1:{first}/old")).unwrap();
+    let response = fetch(&format!("127.0.0.1:{relay_port}"), &url).expect("fetch failed");
+
+    assert_eq!(200, response.status);
+    assert_eq!(b"other", &response.body[..]);
+
+    stop(relay);
+    redirecting.join().unwrap();
+    target.join().unwrap();
 }
 
 #[test]
@@ -248,7 +282,7 @@ fn a_truncated_body_is_an_error_not_a_short_read() {
                 .to_string(),
         ],
     );
-    let relay = start_relay(relay_port, web);
+    let relay = start_relay(relay_port, &[web]);
 
     let url = Url::parse(&format!("http://127.0.0.1:{web}/")).unwrap();
     let result = fetch(&format!("127.0.0.1:{relay_port}"), &url);
@@ -271,7 +305,7 @@ fn a_truncated_chunked_body_is_an_error_not_a_short_read() {
                 .to_string(),
         ],
     );
-    let relay = start_relay(relay_port, web);
+    let relay = start_relay(relay_port, &[web]);
 
     let url = Url::parse(&format!("http://127.0.0.1:{web}/")).unwrap();
     let result = fetch(&format!("127.0.0.1:{relay_port}"), &url);
@@ -298,7 +332,7 @@ fn a_chunked_body_arrives_whole() {
                 .to_string(),
         ],
     );
-    let relay = start_relay(relay_port, web);
+    let relay = start_relay(relay_port, &[web]);
 
     let url = Url::parse(&format!("http://127.0.0.1:{web}/")).unwrap();
     let response = fetch(&format!("127.0.0.1:{relay_port}"), &url).expect("fetch failed");
@@ -322,7 +356,7 @@ fn a_body_over_the_limit_is_an_error_until_the_caller_raises_it() {
                 .to_string(),
         ],
     );
-    let relay = start_relay(relay_port, web);
+    let relay = start_relay(relay_port, &[web]);
 
     let url = Url::parse(&format!("http://127.0.0.1:{web}/")).unwrap();
     let tight = Limits {

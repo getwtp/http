@@ -136,29 +136,105 @@ pub fn fetch_with(relay: &str, url: &Url, limits: Limits) -> io::Result<Response
 
 const MAX_REDIRECTS: usize = 5;
 
-/// Resolves a `Location` header against the URL that produced it.
+/// Resolves a `Location` header against the URL that produced it, as RFC 3986
+/// §5.3 does: a reference is a path, a query, or both, and only the parts it
+/// names are replaced. Anything else resolves it against the wrong resource —
+/// `//other.example/x` as a path on the original host, `#frag` as a path, a
+/// query-only reference against the wrong path.
 fn join(base: &Url, location: &str) -> io::Result<Url> {
-    if location.contains("://") {
-        return Url::parse(location).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
+    let location = location.trim();
+    // A request carries no fragment, so a reference's fragment only matters for
+    // what it says about the rest: `#frag` alone names the same resource.
+    let reference = match location.split_once('#') {
+        Some((before, _)) => before,
+        None => location,
+    };
+
+    if reference.is_empty() {
+        return Ok(base.clone());
     }
-    if location.starts_with('/') {
-        return Ok(Url {
-            scheme: base.scheme.clone(),
-            host: base.host.clone(),
-            port: base.port,
-            path: location.to_string(),
-        });
+    if let Some(authority) = reference.strip_prefix("//") {
+        return Url::parse(&format!("{}://{authority}", base.scheme))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
     }
-    let dir = match base.path.rfind('/') {
-        Some(i) => &base.path[..=i],
-        None => "/",
+    if has_scheme(reference) {
+        return Url::parse(reference).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
+    }
+
+    let (base_path, base_query) = split_query(&base.path);
+    let (ref_path, ref_query) = split_query(reference);
+    let path = if ref_path.is_empty() {
+        base_path.to_string()
+    } else if ref_path.starts_with('/') {
+        remove_dot_segments(ref_path)
+    } else {
+        let dir = match base_path.rfind('/') {
+            Some(i) => &base_path[..=i],
+            None => "/",
+        };
+        remove_dot_segments(&format!("{dir}{ref_path}"))
+    };
+    // A reference with a path replaces the query even when it names none.
+    let query = if ref_path.is_empty() {
+        ref_query.or(base_query)
+    } else {
+        ref_query
     };
     Ok(Url {
         scheme: base.scheme.clone(),
         host: base.host.clone(),
         port: base.port,
-        path: format!("{dir}{location}"),
+        path: match query {
+            Some(query) => format!("{path}?{query}"),
+            None => path,
+        },
     })
+}
+
+/// Whether a reference starts with a scheme, so that a path that merely contains
+/// `://` is not mistaken for an absolute URL.
+fn has_scheme(reference: &str) -> bool {
+    match reference.split_once("://") {
+        Some((scheme, _)) => {
+            scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        }
+        None => false,
+    }
+}
+
+fn split_query(target: &str) -> (&str, Option<&str>) {
+    match target.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (target, None),
+    }
+}
+
+/// Removes `.` and `..` segments (RFC 3986 §5.2.4). The path is always absolute
+/// here, so a `..` above the root is dropped rather than kept.
+fn remove_dot_segments(path: &str) -> String {
+    let trailing = path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..");
+    let mut segments: Vec<&str> = Vec::new();
+    for (i, segment) in path.split('/').enumerate() {
+        match segment {
+            "." => {}
+            ".." => {
+                segments.pop();
+            }
+            // The first segment of an absolute path is the empty string before
+            // the root; any later empty segment is a double slash the server
+            // wrote, and it is requested as written.
+            "" if i == 0 => {}
+            _ => segments.push(segment),
+        }
+    }
+    let mut out = format!("/{}", segments.join("/"));
+    if trailing && !out.ends_with('/') {
+        out.push('/');
+    }
+    out
 }
 
 fn fetch_once(relay: &str, url: &Url, limits: Limits) -> io::Result<Response> {
@@ -668,6 +744,54 @@ mod tests {
             join(&base, "https://other.test/z").unwrap().host,
             "other.test"
         );
+    }
+
+    #[test]
+    fn a_protocol_relative_location_takes_a_new_host() {
+        let base = Url::parse("https://example.com/a/b").unwrap();
+        let target = join(&base, "//other.example/x?y=1").unwrap();
+        assert_eq!(target.scheme, "https");
+        assert_eq!(target.host, "other.example");
+        assert_eq!(target.port, 443);
+        assert_eq!(target.path, "/x?y=1");
+    }
+
+    #[test]
+    fn a_fragment_only_location_is_the_same_resource() {
+        let base = Url::parse("https://example.com/a/b?x=1").unwrap();
+        assert_eq!(join(&base, "#frag").unwrap(), base);
+        assert_eq!(join(&base, "").unwrap(), base);
+    }
+
+    #[test]
+    fn a_query_only_location_replaces_the_query_on_the_same_path() {
+        let base = Url::parse("https://example.com/a/b?x=1").unwrap();
+        assert_eq!(join(&base, "?page=2").unwrap().path, "/a/b?page=2");
+        assert_eq!(join(&base, "?page=2#top").unwrap().path, "/a/b?page=2");
+    }
+
+    #[test]
+    fn a_relative_location_drops_the_base_query() {
+        let base = Url::parse("https://example.com/a/b?x=1").unwrap();
+        assert_eq!(join(&base, "sibling?").unwrap().path, "/a/sibling?");
+        let plain = Url::parse("https://example.com/a/b?x=1").unwrap();
+        assert_eq!(join(&plain, "sibling").unwrap().path, "/a/sibling");
+    }
+
+    #[test]
+    fn dot_segments_are_removed_before_the_request() {
+        let base = Url::parse("https://example.com/a/b/c").unwrap();
+        assert_eq!(join(&base, "../up").unwrap().path, "/a/up");
+        assert_eq!(join(&base, "./here").unwrap().path, "/a/b/here");
+        assert_eq!(join(&base, "/x/./y/../z").unwrap().path, "/x/z");
+        assert_eq!(join(&base, "../../../../top").unwrap().path, "/top");
+        assert_eq!(join(&base, "/dir/").unwrap().path, "/dir/");
+    }
+
+    #[test]
+    fn a_path_containing_a_scheme_separator_is_still_a_path() {
+        let base = Url::parse("https://example.com/a").unwrap();
+        assert_eq!(join(&base, "/a/b://c").unwrap().path, "/a/b://c");
     }
 
     #[test]

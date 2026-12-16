@@ -25,9 +25,17 @@ impl Url {
             "/".to_string()
         } else {
             let tail = &rest[split..];
-            match tail.strip_prefix('#').map(|f| format!("/{f}")) {
-                Some(fragment_only) => fragment_only,
-                None => tail.trim_end_matches('#').to_string(),
+            // A request carries no fragment: it names a place in a document
+            // rather than on the wire, so `#top` is dropped instead of becoming
+            // a path.
+            let target = match tail.split_once('#') {
+                Some((before, _)) => before,
+                None => tail,
+            };
+            if target.starts_with('/') {
+                target.to_string()
+            } else {
+                format!("/{target}")
             }
         };
 
@@ -82,6 +90,17 @@ mod tests {
         assert_eq!(u.port, 8080);
         assert_eq!(u.path, "/");
         assert_eq!(u.authority(), "127.0.0.1:8080");
+    }
+
+    #[test]
+    fn drops_a_fragment_and_keeps_the_query() {
+        assert_eq!(
+            Url::parse("https://example.com/a?b=1#c").unwrap().path,
+            "/a?b=1"
+        );
+        assert_eq!(Url::parse("https://example.com/#top").unwrap().path, "/");
+        assert_eq!(Url::parse("https://example.com#top").unwrap().path, "/");
+        assert_eq!(Url::parse("https://example.com?x=1").unwrap().path, "/?x=1");
     }
 
     #[test]

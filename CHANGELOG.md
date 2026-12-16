@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- A `Location` header is resolved as RFC 3986 §5.3 resolves one: a
+  protocol-relative `//host/path` keeps the scheme and takes the new host, a
+  fragment-only or empty reference is the same resource, a query-only reference
+  keeps the path, a relative path drops the base query, and `.`/`..` segments
+  are removed before the request. A URL argument's fragment is dropped rather
+  than requested as a path.
 - An interim `1xx` response (`100 Continue`, `103 Early Hints`) is skipped and
   the final head is returned, instead of the interim one being taken as the
   answer with the real response left unread. Interim heads share the head
