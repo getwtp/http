@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+- The request target is always origin-form: `Url::parse` splits the authority,
+  path and query explicitly and drops the fragment before either is chosen, so
+  `https://example.com/#frag` requests `/` instead of `/#frag`, a fragment
+  directly after the authority is not a path, and a query on a bare authority
+  is `/?q` rather than `?q`. An end-to-end case asserts the request line the
+  origin receives.
+- `Url::parse` drops userinfo before choosing the host, and recognises an IPv6
+  literal by its brackets: `https://user:pw@example.com/x` dials `example.com`
+  instead of `user:pw@example.com`, and `http://[::1]:8080/` dials `::1`, so an
+  IPv6 target now reaches the TLS layer as an IP address instead of a bracketed
+  name `ServerName` refuses. The host keeps no brackets; the `Host` header and
+  `Display` put them back. A port that is not decimal, and an unbracketed IPv6
+  literal, are errors rather than part of the host name.
+- The request head is built by one function and announces
+  `User-Agent: wayfarer/<crate version>`, taken from `CARGO_PKG_VERSION`, so the
+  string follows the release instead of saying `0.1`.
+- Every stage of a fetch has a deadline. `Timeouts` bounds the connect (TCP,
+  WebSocket upgrade and WTP handshake, 10 s), the TLS handshake (15 s of
+  silence), silence once the request is on the wire (30 s) and the whole fetch
+  across redirects (300 s); each is applied as a socket read and write timeout
+  cut down to what the whole-fetch deadline has left, and the exhausted credit
+  loop in `Sock::write` waits on that deadline instead of spinning. A relay
+  that accepts and stops forwarding is now `io::ErrorKind::TimedOut` rather than
+  a hang. `Options` carries the timeouts beside the `Limits`, `fetch` and
+  `fetch_with` keep their signatures, `fetch_with_options` takes the policy per
+  call, and `wayfarer fetch --timeout <secs>` sets the whole-fetch budget.
+- The TLS path is exercised end to end, which nothing did before: a case serves
+  https from a certificate minted at test time, adds its root through the new
+  `Options::roots`, and asserts the body and a non-zero `timings.tls`; two more
+  cases assert that an untrusted root, and a certificate for another name,
+  fail at the `tls` stage rather than succeeding quietly. `rcgen` and the server
+  half of `rustls` are test-only dependencies, both on `ring` like the client.
 - `wayfarer fetch` rejects an option it does not know and a second URL
   instead of taking either as the URL, `--help` exits 0, and the summary line
   prints the URL the body came from after redirects. `Response` carries that

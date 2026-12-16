@@ -62,3 +62,15 @@ fn help_exits_zero() {
         stdout(&out)
     );
 }
+
+#[test]
+fn a_timeout_without_a_number_is_an_error() {
+    let out = run(&["fetch", "https://example.com/", "--timeout"]);
+
+    assert_eq!(Some(2), out.status.code());
+    assert!(
+        stderr(&out).contains("--timeout needs a number of seconds"),
+        "{}",
+        stderr(&out)
+    );
+}

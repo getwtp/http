@@ -3,15 +3,18 @@
 //! The relay is the Node reference implementation, spawned as a child process,
 //! because that is what the client will actually talk to.
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use wayfarer_http::{fetch, fetch_with, Limits, Url};
+use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use wayfarer_http::{fetch, fetch_with, fetch_with_options, Limits, Options, Timeouts, Url};
 
 fn free_port() -> u16 {
     // `bind(0)` hands out a port and then lets it go, so the next `bind(0)` in a
@@ -55,6 +58,29 @@ fn serve_bytes(port: u16, responses: Vec<Vec<u8>>) -> thread::JoinHandle<()> {
 fn stop(mut relay: Child) {
     let _ = relay.kill();
     let _ = relay.wait();
+}
+
+/// `serve`, keeping the request line of every connection it answers.
+fn serve_capturing(
+    port: u16,
+    responses: Vec<String>,
+) -> (thread::JoinHandle<()>, Arc<Mutex<Vec<String>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let requests = Arc::clone(&seen);
+    let handle = thread::spawn(move || {
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        for response in responses {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = socket.read(&mut buf).unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]).to_string();
+            let line = head.lines().next().unwrap_or_default().to_string();
+            requests.lock().unwrap().push(line);
+            socket.write_all(response.as_bytes()).unwrap();
+            socket.flush().unwrap();
+        }
+    });
+    (handle, seen)
 }
 
 fn relay_path() -> PathBuf {
@@ -121,6 +147,39 @@ fn fetches_a_plain_http_body_through_the_relay() {
 
     assert_eq!(200, response.status);
     assert_eq!(b"hello world", &response.body[..]);
+
+    stop(relay);
+    server.join().unwrap();
+}
+
+#[test]
+fn the_request_line_carries_no_fragment_and_always_a_path() {
+    let web = free_port();
+    let relay_port = free_port();
+    let ok = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nhi".to_string();
+    let (server, seen) = serve_capturing(web, vec![ok; 3]);
+    let relay = start_relay(relay_port, &[web]);
+    let addr = format!("127.0.0.1:{relay_port}");
+
+    for url in [
+        format!("http://127.0.0.1:{web}/a?b=1#c"),
+        format!("http://127.0.0.1:{web}?q=1"),
+        format!("http://127.0.0.1:{web}/#top"),
+    ] {
+        let url = Url::parse(&url).unwrap();
+        fetch(&addr, &url).expect("fetch failed");
+    }
+
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        [
+            "GET /a?b=1 HTTP/1.1",
+            "GET /?q=1 HTTP/1.1",
+            "GET / HTTP/1.1"
+        ],
+        "a fragment reached the wire, or a query lost its path"
+    );
 
     stop(relay);
     server.join().unwrap();
@@ -410,6 +469,262 @@ fn a_body_over_the_limit_is_an_error_until_the_caller_raises_it() {
     let response = fetch_with(&format!("127.0.0.1:{relay_port}"), &url, raised)
         .expect("the raised limit should allow the body");
     assert_eq!(b"hello world", &response.body[..]);
+
+    stop(relay);
+    server.join().unwrap();
+}
+
+/// Accepts one connection and then says nothing for ten seconds. Both stalls
+/// below leave the socket open, so the client is waiting rather than reading an
+/// end-of-stream.
+fn hold_silently(port: u16) -> thread::JoinHandle<()> {
+    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        thread::sleep(Duration::from_secs(10));
+        drop(socket);
+    })
+}
+
+#[test]
+fn a_stalled_origin_times_out_instead_of_hanging() {
+    let web = free_port();
+    let relay_port = free_port();
+    let server = hold_silently(web);
+    let relay = start_relay(relay_port, &[web]);
+
+    let url = Url::parse(&format!("http://127.0.0.1:{web}/")).unwrap();
+    let options = Options {
+        timeouts: Timeouts {
+            read: Duration::from_millis(300),
+            ..Timeouts::default()
+        },
+        ..Options::default()
+    };
+
+    let start = Instant::now();
+    let err = fetch_with_options(&format!("127.0.0.1:{relay_port}"), &url, &options)
+        .expect_err("a silent origin must not look like a response");
+    let elapsed = start.elapsed();
+
+    assert_eq!(io::ErrorKind::TimedOut, err.kind(), "{err}");
+    assert!(err.to_string().contains("timed out"), "{err}");
+    assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+
+    stop(relay);
+    drop(server);
+}
+
+#[test]
+fn a_relay_that_never_answers_the_upgrade_times_out_at_connect() {
+    let relay_port = free_port();
+    let silent = hold_silently(relay_port);
+
+    let url = Url::parse("http://127.0.0.1:1/").unwrap();
+    let options = Options {
+        timeouts: Timeouts {
+            connect: Duration::from_millis(300),
+            ..Timeouts::default()
+        },
+        ..Options::default()
+    };
+
+    let start = Instant::now();
+    let err = fetch_with_options(&format!("127.0.0.1:{relay_port}"), &url, &options)
+        .expect_err("a relay that accepts and says nothing must not be waited on");
+    let elapsed = start.elapsed();
+
+    assert_eq!(io::ErrorKind::TimedOut, err.kind(), "{err}");
+    assert!(err.to_string().contains("connect"), "{err}");
+    assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+
+    drop(silent);
+}
+
+#[test]
+fn the_whole_fetch_is_bounded_even_when_each_stage_is_not() {
+    let web = free_port();
+    let relay_port = free_port();
+    let server = hold_silently(web);
+    let relay = start_relay(relay_port, &[web]);
+
+    let url = Url::parse(&format!("http://127.0.0.1:{web}/")).unwrap();
+    let options = Options {
+        timeouts: Timeouts {
+            total: Duration::from_millis(300),
+            ..Timeouts::default()
+        },
+        ..Options::default()
+    };
+
+    let start = Instant::now();
+    let err = fetch_with_options(&format!("127.0.0.1:{relay_port}"), &url, &options)
+        .expect_err("the whole fetch has a deadline of its own");
+    let elapsed = start.elapsed();
+
+    assert_eq!(io::ErrorKind::TimedOut, err.kind(), "{err}");
+    assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+
+    stop(relay);
+    drop(server);
+}
+
+/// A private root and a leaf certificate for `name`, with the leaf's key. Minted
+/// at test time rather than committed, so it never expires in the tree: the
+/// client trusts the root because the test hands it over, not because it is in
+/// the webpki set.
+struct Fixture {
+    root: Vec<u8>,
+    leaf: Vec<u8>,
+    key: Vec<u8>,
+}
+
+fn fixture_certificate(name: &str) -> Fixture {
+    let mut root_params = CertificateParams::new(Vec::new()).unwrap();
+    root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    root_params
+        .distinguished_name
+        .push(DnType::CommonName, "wayfarer test root");
+    let root_key = KeyPair::generate().unwrap();
+    let root = root_params.self_signed(&root_key).unwrap();
+
+    let mut params = CertificateParams::new(vec![name.to_string()]).unwrap();
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    params
+        .distinguished_name
+        .push(DnType::CommonName, name.to_string());
+    let key = KeyPair::generate().unwrap();
+    let leaf = params.signed_by(&key, &root, &root_key).unwrap();
+
+    Fixture {
+        root: root.der().to_vec(),
+        leaf: leaf.der().to_vec(),
+        key: key.serialize_der(),
+    }
+}
+
+/// Serves `responses` over TLS, one per connection, then exits the thread.
+#[allow(deprecated)] // `builder` is the only spelling without naming a provider twice.
+fn serve_tls(
+    port: u16,
+    cert: Vec<u8>,
+    key: Vec<u8>,
+    responses: Vec<String>,
+) -> thread::JoinHandle<()> {
+    let config = Arc::new(
+        ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(cert)],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
+            )
+            .expect("the fixture certificate must be usable by rustls"),
+    );
+    thread::spawn(move || {
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        for response in responses {
+            let (tcp, _) = listener.accept().unwrap();
+            let conn = ServerConnection::new(Arc::clone(&config)).unwrap();
+            let mut tls = StreamOwned::new(conn, tcp);
+            let mut buf = [0u8; 4096];
+            let _ = tls.read(&mut buf);
+            // A handshake the client refused leaves this connection broken, and
+            // the cases below mean to see that rather than a panic here.
+            let _ = tls.write_all(response.as_bytes());
+            let _ = tls.flush();
+            let _ = tls.sock.shutdown(std::net::Shutdown::Write);
+        }
+    })
+}
+
+#[test]
+fn fetches_an_https_body_through_the_relay() {
+    // The 1.1.0 release was the one where https worked; before this case no
+    // test ran the handshake at all.
+    let fixture = fixture_certificate("127.0.0.1");
+    let web = free_port();
+    let relay_port = free_port();
+    let server = serve_tls(
+        web,
+        fixture.leaf,
+        fixture.key,
+        vec![
+            "HTTP/1.1 200 OK\r\ncontent-length: 11\r\nconnection: close\r\n\r\nhello world"
+                .to_string(),
+        ],
+    );
+    let relay = start_relay(relay_port, &[web]);
+
+    let url = Url::parse(&format!("https://127.0.0.1:{web}/")).unwrap();
+    let options = Options {
+        roots: vec![fixture.root],
+        ..Options::default()
+    };
+    let response = fetch_with_options(&format!("127.0.0.1:{relay_port}"), &url, &options)
+        .expect("fetch failed");
+
+    assert_eq!(200, response.status);
+    assert_eq!(b"hello world", &response.body[..]);
+    assert_eq!("https", response.url.scheme);
+    assert!(
+        response.timings.tls > Duration::ZERO,
+        "the handshake must be timed: {:?}",
+        response.timings
+    );
+
+    stop(relay);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_certificate_no_trust_store_holds_fails_at_the_tls_stage() {
+    let fixture = fixture_certificate("127.0.0.1");
+    let web = free_port();
+    let relay_port = free_port();
+    let server = serve_tls(
+        web,
+        fixture.leaf,
+        fixture.key,
+        vec!["HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nhi".to_string()],
+    );
+    let relay = start_relay(relay_port, &[web]);
+
+    let url = Url::parse(&format!("https://127.0.0.1:{web}/")).unwrap();
+    let err = fetch_with_options(
+        &format!("127.0.0.1:{relay_port}"),
+        &url,
+        &Options::default(),
+    )
+    .expect_err("an untrusted certificate must not produce a response");
+    assert!(err.to_string().starts_with("tls:"), "{err}");
+
+    stop(relay);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_certificate_for_another_name_fails_even_though_its_root_is_trusted() {
+    // The handshake is made for the URL's host, so this proves the name is
+    // checked rather than the chain alone.
+    let fixture = fixture_certificate("other.test");
+    let web = free_port();
+    let relay_port = free_port();
+    let server = serve_tls(
+        web,
+        fixture.leaf,
+        fixture.key,
+        vec!["HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nhi".to_string()],
+    );
+    let relay = start_relay(relay_port, &[web]);
+
+    let url = Url::parse(&format!("https://127.0.0.1:{web}/")).unwrap();
+    let options = Options {
+        roots: vec![fixture.root],
+        ..Options::default()
+    };
+    let err = fetch_with_options(&format!("127.0.0.1:{relay_port}"), &url, &options)
+        .expect_err("a certificate for another name must not be accepted");
+    assert!(err.to_string().starts_with("tls:"), "{err}");
 
     stop(relay);
     server.join().unwrap();
