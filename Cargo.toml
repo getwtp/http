@@ -14,7 +14,7 @@ name = "wayfarer"
 path = "src/main.rs"
 
 [dependencies]
-wtp = { git = "https://github.com/getwtp/translator", tag = "v1.3.0" }
+wtp = { git = "https://github.com/getwtp/translator", tag = "v1.7.0" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
 sha1 = "0.10"

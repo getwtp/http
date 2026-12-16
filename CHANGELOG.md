@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- `wtp` moves from `v1.3.0` to `v1.7.0`, the wire core the rest of the
+  organisation pins. One thing is observable, and only on the wire:
+  `Config::default()` in `v1.7.0` offers version 2 in `HELLO` (with v1-encoded
+  capabilities, byte-identical to the pinned `caps-v1-downgrade` vector) where
+  `v1.3.0` offered version 1, so a v1 relay answers v1 exactly as before and a
+  v2 relay now negotiates v2. Nothing above the stream changes — the same
+  `CONNECT`, the same frames, the same `Sock` — and the whole suite passes
+  unchanged, including the end-to-end runs against the v1 reference relay.
+  Datagrams, session and stream resume, and `ConnectOpts::parent` are reachable
+  in `v1.7.0` and none is used here; the end-of-stream fix in `v1.5.1` does not
+  reach this crate, which reads unconditionally. A dependency pin is not an API
+  change, so the crate stays at 2.0.0.
+
 ## 2.0.0 â€” 2026-12-16
 
 A major release because the public API was too narrow to be a library: there was
