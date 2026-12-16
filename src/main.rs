@@ -17,7 +17,11 @@ options:
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+    if args.first().is_some_and(|a| a == "-h" || a == "--help") {
+        print!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    if args.is_empty() {
         eprint!("{USAGE}");
         return ExitCode::from(2);
     }
@@ -35,6 +39,10 @@ fn main() -> ExitCode {
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                return ExitCode::SUCCESS;
+            }
             "--relay" => {
                 i += 1;
                 match args.get(i) {
@@ -66,7 +74,20 @@ fn main() -> ExitCode {
                     }
                 }
             }
-            other => url_arg = Some(other.to_string()),
+            other => {
+                // A flag this command does not know is a typo, not a URL:
+                // taking it as one fetched the flag's own text and never looked
+                // at the URL behind it.
+                if other.starts_with('-') {
+                    eprintln!("unknown option: {other}\n\n{USAGE}");
+                    return ExitCode::from(2);
+                }
+                if url_arg.is_some() {
+                    eprintln!("only one url can be fetched\n\n{USAGE}");
+                    return ExitCode::from(2);
+                }
+                url_arg = Some(other.to_string());
+            }
         }
         i += 1;
     }
@@ -92,7 +113,9 @@ fn main() -> ExitCode {
         }
     };
 
-    println!("{} {} {}", url_arg, response.status, response.reason);
+    // The URL actually fetched: after a redirect this is where the body came
+    // from, not what was typed.
+    println!("{} {} {}", response.url, response.status, response.reason);
     for (name, value) in &response.headers {
         println!("  {name}: {value}");
     }

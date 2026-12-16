@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- `wayfarer fetch` rejects an option it does not know and a second URL
+  instead of taking either as the URL, `--help` exits 0, and the summary line
+  prints the URL the body came from after redirects. `Response` carries that
+  URL as `url`, and `Url` implements `Display`.
+- A `Location` header is resolved as RFC 3986 §5.3 resolves one: a
+  protocol-relative `//host/path` keeps the scheme and takes the new host, a
+  fragment-only or empty reference is the same resource, a query-only reference
+  keeps the path, a relative path drops the base query, and `.`/`..` segments
+  are removed before the request. A URL argument's fragment is dropped rather
+  than requested as a path.
+- An interim `1xx` response (`100 Continue`, `103 Early Hints`) is skipped and
+  the final head is returned, instead of the interim one being taken as the
+  answer with the real response left unread. Interim heads share the head
+  budget; `101 Switching Protocols` is returned as final.
+- A gzip body is returned with a head that describes it: `content-encoding`
+  is removed and a declared `content-length` is corrected to the decoded
+  length, so the head no longer claims the caller holds a compressed body.
+- The response head is read as bytes and field values are decoded lossily, so a
+  value carrying `obs-text` (0x80–0xFF) no longer fails the whole fetch. A
+  folded (obs-fold) header line is unfolded into the field above it, with the
+  fold becoming a single space, instead of being dropped; a line that is neither
+  a field nor a continuation is now an error rather than silently skipped.
 - A chunked body that ends before the final chunk is an error, matching the
   `Content-Length` case, and a chunk whose data is not followed by CRLF is
   rejected. An unparseable or conflicting `Content-Length` is rejected too,

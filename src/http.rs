@@ -91,6 +91,9 @@ impl Write for Transport {
 
 #[derive(Debug)]
 pub struct Response {
+    /// The URL the body came from: after redirects, the last one followed,
+    /// rather than the one the caller asked for.
+    pub url: Url,
     pub status: u16,
     pub reason: String,
     pub headers: Vec<(String, String)>,
@@ -136,29 +139,105 @@ pub fn fetch_with(relay: &str, url: &Url, limits: Limits) -> io::Result<Response
 
 const MAX_REDIRECTS: usize = 5;
 
-/// Resolves a `Location` header against the URL that produced it.
+/// Resolves a `Location` header against the URL that produced it, as RFC 3986
+/// §5.3 does: a reference is a path, a query, or both, and only the parts it
+/// names are replaced. Anything else resolves it against the wrong resource —
+/// `//other.example/x` as a path on the original host, `#frag` as a path, a
+/// query-only reference against the wrong path.
 fn join(base: &Url, location: &str) -> io::Result<Url> {
-    if location.contains("://") {
-        return Url::parse(location).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
+    let location = location.trim();
+    // A request carries no fragment, so a reference's fragment only matters for
+    // what it says about the rest: `#frag` alone names the same resource.
+    let reference = match location.split_once('#') {
+        Some((before, _)) => before,
+        None => location,
+    };
+
+    if reference.is_empty() {
+        return Ok(base.clone());
     }
-    if location.starts_with('/') {
-        return Ok(Url {
-            scheme: base.scheme.clone(),
-            host: base.host.clone(),
-            port: base.port,
-            path: location.to_string(),
-        });
+    if let Some(authority) = reference.strip_prefix("//") {
+        return Url::parse(&format!("{}://{authority}", base.scheme))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
     }
-    let dir = match base.path.rfind('/') {
-        Some(i) => &base.path[..=i],
-        None => "/",
+    if has_scheme(reference) {
+        return Url::parse(reference).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
+    }
+
+    let (base_path, base_query) = split_query(&base.path);
+    let (ref_path, ref_query) = split_query(reference);
+    let path = if ref_path.is_empty() {
+        base_path.to_string()
+    } else if ref_path.starts_with('/') {
+        remove_dot_segments(ref_path)
+    } else {
+        let dir = match base_path.rfind('/') {
+            Some(i) => &base_path[..=i],
+            None => "/",
+        };
+        remove_dot_segments(&format!("{dir}{ref_path}"))
+    };
+    // A reference with a path replaces the query even when it names none.
+    let query = if ref_path.is_empty() {
+        ref_query.or(base_query)
+    } else {
+        ref_query
     };
     Ok(Url {
         scheme: base.scheme.clone(),
         host: base.host.clone(),
         port: base.port,
-        path: format!("{dir}{location}"),
+        path: match query {
+            Some(query) => format!("{path}?{query}"),
+            None => path,
+        },
     })
+}
+
+/// Whether a reference starts with a scheme, so that a path that merely contains
+/// `://` is not mistaken for an absolute URL.
+fn has_scheme(reference: &str) -> bool {
+    match reference.split_once("://") {
+        Some((scheme, _)) => {
+            scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        }
+        None => false,
+    }
+}
+
+fn split_query(target: &str) -> (&str, Option<&str>) {
+    match target.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (target, None),
+    }
+}
+
+/// Removes `.` and `..` segments (RFC 3986 §5.2.4). The path is always absolute
+/// here, so a `..` above the root is dropped rather than kept.
+fn remove_dot_segments(path: &str) -> String {
+    let trailing = path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..");
+    let mut segments: Vec<&str> = Vec::new();
+    for (i, segment) in path.split('/').enumerate() {
+        match segment {
+            "." => {}
+            ".." => {
+                segments.pop();
+            }
+            // The first segment of an absolute path is the empty string before
+            // the root; any later empty segment is a double slash the server
+            // wrote, and it is requested as written.
+            "" if i == 0 => {}
+            _ => segments.push(segment),
+        }
+    }
+    let mut out = format!("/{}", segments.join("/"));
+    if trailing && !out.ends_with('/') {
+        out.push('/');
+    }
+    out
 }
 
 fn fetch_once(relay: &str, url: &Url, limits: Limits) -> io::Result<Response> {
@@ -190,7 +269,7 @@ fn fetch_once(relay: &str, url: &Url, limits: Limits) -> io::Result<Response> {
     let Head {
         status,
         reason,
-        headers,
+        mut headers,
     } = stage(read_head(&mut stream, &limits), "headers")?;
     let mut ttfb = None;
 
@@ -256,9 +335,20 @@ fn fetch_once(relay: &str, url: &Url, limits: Limits) -> io::Result<Response> {
         .map(|(_, v)| v.to_ascii_lowercase());
     if encoding.as_deref() == Some("gzip") {
         body = stage(gunzip(&body, limits.max_body), "gzip body")?;
+        // The head goes back out describing the bytes the caller now holds: the
+        // body is no longer encoded, so no encoding is claimed, and a declared
+        // length is corrected to the decoded one instead of describing the
+        // compressed stream it came from.
+        headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-encoding"));
+        for (name, value) in headers.iter_mut() {
+            if name.eq_ignore_ascii_case("content-length") {
+                *value = body.len().to_string();
+            }
+        }
     }
 
     Ok(Response {
+        url: url.clone(),
         status,
         reason,
         headers,
@@ -312,39 +402,76 @@ fn content_length(headers: &[(String, String)]) -> io::Result<Option<usize>> {
     Ok(declared)
 }
 
-/// Reads one line, drawing its size down from `budget` and refusing to grow the
-/// line past what is left — the head and the chunk-size line both arrive from a
-/// peer that may never send a newline.
+/// Reads one line as bytes, drawing its size down from `budget` and refusing to
+/// grow the line past what is left — the head and the chunk-size line both
+/// arrive from a peer that may never send a newline.
+///
+/// The line stays bytes: a header field value legally carries `obs-text`
+/// (0x80–0xFF), so a latin-1 filename in `content-disposition` is a response
+/// that renders fine and must not fail the fetch. Callers decode field values
+/// lossily instead of refusing the head.
 fn read_line_limited<R: BufRead>(
     reader: &mut R,
-    line: &mut String,
+    line: &mut Vec<u8>,
     budget: &mut usize,
 ) -> io::Result<usize> {
     let room = *budget;
-    let mut bytes = Vec::new();
-    reader.take(room as u64 + 1).read_until(b'\n', &mut bytes)?;
-    if bytes.len() > room {
+    line.clear();
+    reader.take(room as u64 + 1).read_until(b'\n', line)?;
+    if line.len() > room {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("response line exceeds the {room}-byte head limit"),
         ));
     }
-    *budget -= bytes.len();
-    *line = String::from_utf8(bytes)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "response head is not UTF-8"))?;
+    *budget -= line.len();
     Ok(line.len())
 }
 
+/// A head line that is neither a field nor a continuation of one: the head is
+/// malformed, and dropping the line would hide a field that governs framing.
+fn malformed_header(line: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("malformed header line: {line:?}"),
+    )
+}
+
+/// Reads the response head, skipping interim `1xx` responses: a `100 Continue`
+/// or a `103 Early Hints` is followed by the head the caller asked for, and
+/// returning one as the answer leaves the real response unread in the stream.
+///
+/// `101 Switching Protocols` is not skipped, because it ends the HTTP/1.1
+/// exchange rather than preceding another head; this crate sends no `Upgrade`
+/// and never parses what follows a switch.
 fn read_head<R: BufRead>(reader: &mut R, limits: &Limits) -> io::Result<Head> {
+    // One budget for the whole chain: an interim head is as attacker-controlled
+    // as the final one, so an unbounded count of them must not be free.
     let mut budget = limits.max_head;
-    let mut line = String::new();
-    read_line_limited(reader, &mut line, &mut budget)?;
-    let mut parts = line.trim_end().splitn(3, ' ');
+    loop {
+        let head = read_one_head(reader, limits, &mut budget)?;
+        if (100..200).contains(&head.status) && head.status != 101 {
+            continue;
+        }
+        return Ok(head);
+    }
+}
+
+fn read_one_head<R: BufRead>(
+    reader: &mut R,
+    limits: &Limits,
+    budget: &mut usize,
+) -> io::Result<Head> {
+    let mut bytes = Vec::new();
+    read_line_limited(reader, &mut bytes, budget)?;
+    let status_line = String::from_utf8_lossy(&bytes);
+    let status_line = status_line.trim_end();
+    let mut parts = status_line.splitn(3, ' ');
     let version = parts.next().unwrap_or_default();
     if !version.starts_with("HTTP/") {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("bad status line: {line:?}"),
+            format!("bad status line: {status_line:?}"),
         ));
     }
     let status = parts
@@ -353,15 +480,33 @@ fn read_head<R: BufRead>(reader: &mut R, limits: &Limits) -> io::Result<Head> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad status code"))?;
     let reason = parts.next().unwrap_or("").trim().to_string();
 
-    let mut headers = Vec::new();
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut bytes = Vec::new();
     loop {
-        let mut header = String::new();
-        if read_line_limited(reader, &mut header, &mut budget)? == 0 {
+        if read_line_limited(reader, &mut bytes, budget)? == 0 {
             break;
         }
-        let header = header.trim_end();
-        if header.is_empty() {
+        let line = String::from_utf8_lossy(&bytes);
+        let line = line.trim_end();
+        if line.is_empty() {
             break;
+        }
+        // A folded line is CRLF followed by SP or HTAB and continues the field
+        // above it (RFC 9112 §5.2). It is unfolded here rather than rejected,
+        // because the field the server meant is the value across both lines:
+        // a continuation that became its own line, or vanished, would change
+        // what the head says.
+        if line.starts_with(' ') || line.starts_with('\t') {
+            let continuation = line.trim_start();
+            match headers.last_mut() {
+                Some((_, value)) if value.is_empty() => value.push_str(continuation),
+                Some((_, value)) => {
+                    value.push(' ');
+                    value.push_str(continuation);
+                }
+                None => return Err(malformed_header(line)),
+            }
+            continue;
         }
         if headers.len() >= limits.max_headers {
             return Err(io::Error::new(
@@ -369,9 +514,8 @@ fn read_head<R: BufRead>(reader: &mut R, limits: &Limits) -> io::Result<Head> {
                 format!("response has more than {} headers", limits.max_headers),
             ));
         }
-        if let Some((name, value)) = header.split_once(':') {
-            headers.push((name.trim().to_string(), value.trim().to_string()));
-        }
+        let (name, value) = line.split_once(':').ok_or_else(|| malformed_header(line))?;
+        headers.push((name.trim().to_string(), value.trim().to_string()));
     }
     Ok(Head {
         status,
@@ -409,7 +553,7 @@ fn read_chunked<R: BufRead>(
     limits: &Limits,
 ) -> io::Result<()> {
     loop {
-        let mut line = String::new();
+        let mut line = Vec::new();
         let mut line_budget = MAX_CHUNK_LINE;
         if read_line_limited(reader, &mut line, &mut line_budget)? == 0 {
             return Err(io::Error::new(
@@ -417,6 +561,7 @@ fn read_chunked<R: BufRead>(
                 "chunked body ended before the final chunk",
             ));
         }
+        let line = String::from_utf8_lossy(&line);
         let size_text = line.trim().split(';').next().unwrap_or_default().trim();
         let size = usize::from_str_radix(size_text, 16).map_err(|_| {
             io::Error::new(
@@ -428,9 +573,9 @@ fn read_chunked<R: BufRead>(
             // Trailer section, ends with a blank line.
             let mut budget = limits.max_head;
             loop {
-                let mut trailer = String::new();
+                let mut trailer = Vec::new();
                 if read_line_limited(reader, &mut trailer, &mut budget)? == 0
-                    || trailer.trim_end().is_empty()
+                    || trailer.iter().all(|&b| b == b'\r' || b == b'\n')
                 {
                     break;
                 }
@@ -606,9 +751,139 @@ mod tests {
     }
 
     #[test]
+    fn a_protocol_relative_location_takes_a_new_host() {
+        let base = Url::parse("https://example.com/a/b").unwrap();
+        let target = join(&base, "//other.example/x?y=1").unwrap();
+        assert_eq!(target.scheme, "https");
+        assert_eq!(target.host, "other.example");
+        assert_eq!(target.port, 443);
+        assert_eq!(target.path, "/x?y=1");
+    }
+
+    #[test]
+    fn a_fragment_only_location_is_the_same_resource() {
+        let base = Url::parse("https://example.com/a/b?x=1").unwrap();
+        assert_eq!(join(&base, "#frag").unwrap(), base);
+        assert_eq!(join(&base, "").unwrap(), base);
+    }
+
+    #[test]
+    fn a_query_only_location_replaces_the_query_on_the_same_path() {
+        let base = Url::parse("https://example.com/a/b?x=1").unwrap();
+        assert_eq!(join(&base, "?page=2").unwrap().path, "/a/b?page=2");
+        assert_eq!(join(&base, "?page=2#top").unwrap().path, "/a/b?page=2");
+    }
+
+    #[test]
+    fn a_relative_location_drops_the_base_query() {
+        let base = Url::parse("https://example.com/a/b?x=1").unwrap();
+        assert_eq!(join(&base, "sibling?").unwrap().path, "/a/sibling?");
+        let plain = Url::parse("https://example.com/a/b?x=1").unwrap();
+        assert_eq!(join(&plain, "sibling").unwrap().path, "/a/sibling");
+    }
+
+    #[test]
+    fn dot_segments_are_removed_before_the_request() {
+        let base = Url::parse("https://example.com/a/b/c").unwrap();
+        assert_eq!(join(&base, "../up").unwrap().path, "/a/up");
+        assert_eq!(join(&base, "./here").unwrap().path, "/a/b/here");
+        assert_eq!(join(&base, "/x/./y/../z").unwrap().path, "/x/z");
+        assert_eq!(join(&base, "../../../../top").unwrap().path, "/top");
+        assert_eq!(join(&base, "/dir/").unwrap().path, "/dir/");
+    }
+
+    #[test]
+    fn a_path_containing_a_scheme_separator_is_still_a_path() {
+        let base = Url::parse("https://example.com/a").unwrap();
+        assert_eq!(join(&base, "/a/b://c").unwrap().path, "/a/b://c");
+    }
+
+    #[test]
     fn rejects_a_bad_status_line() {
         let raw = "not http\r\n\r\n";
         let mut reader = BufReader::new(Cursor::new(raw));
         assert!(read_head(&mut reader, &Limits::default()).is_err());
+    }
+
+    fn head(raw: &[u8]) -> io::Result<Head> {
+        let mut reader = BufReader::new(Cursor::new(raw));
+        read_head(&mut reader, &Limits::default())
+    }
+
+    #[test]
+    fn accepts_a_field_value_that_is_not_utf8() {
+        // "café" written as latin-1: obs-text is legal in a field value, and
+        // refusing it failed the whole fetch over one byte a browser renders.
+        let mut raw = b"HTTP/1.1 200 OK\r\ncontent-disposition: filename=\"caf".to_vec();
+        raw.push(0xe9);
+        raw.extend_from_slice(b".txt\"\r\n\r\n");
+
+        let head = head(&raw).unwrap();
+        assert_eq!(head.headers[0].0, "content-disposition");
+        assert!(
+            head.headers[0].1.contains("caf\u{fffd}.txt"),
+            "{}",
+            head.headers[0].1
+        );
+    }
+
+    #[test]
+    fn accepts_a_non_utf8_reason_phrase() {
+        let mut raw = b"HTTP/1.1 404 Caf".to_vec();
+        raw.push(0xe9);
+        raw.extend_from_slice(b"\r\ncontent-length: 0\r\n\r\n");
+        assert_eq!(head(&raw).unwrap().status, 404);
+    }
+
+    #[test]
+    fn unfolds_a_folded_header_into_the_field_above_it() {
+        let raw = b"HTTP/1.1 200 OK\r\nx-note: one\r\n  two\r\ncontent-length: 0\r\n\r\n";
+        let head = head(raw).unwrap();
+        assert_eq!(head.headers.len(), 2);
+        assert_eq!(
+            head.headers[0],
+            ("x-note".to_string(), "one two".to_string())
+        );
+    }
+
+    #[test]
+    fn a_head_line_with_no_colon_is_malformed() {
+        let raw = b"HTTP/1.1 200 OK\r\nthis is not a header\r\n\r\n";
+        let err = head(raw).unwrap_err();
+        assert_eq!(io::ErrorKind::InvalidData, err.kind());
+        assert!(err.to_string().contains("malformed header line"), "{err}");
+    }
+
+    #[test]
+    fn skips_an_interim_response_before_the_real_head() {
+        // Cloudflare and others send 103 Early Hints before the head; reading it
+        // as the answer returned a 103 with no body and left the 200 unread.
+        let raw = b"HTTP/1.1 103 Early Hints\r\nlink: </a.css>; rel=preload\r\n\r\n\
+                    HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nhi";
+        let head = head(raw).unwrap();
+        assert_eq!(200, head.status);
+        assert_eq!(head.headers.len(), 1);
+        assert_eq!(head.headers[0].0, "content-length");
+    }
+
+    #[test]
+    fn skips_a_continue_before_the_real_head() {
+        let raw = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nhi";
+        assert_eq!(200, head(raw).unwrap().status);
+    }
+
+    #[test]
+    fn a_switching_protocols_head_is_final() {
+        // 101 ends the HTTP/1.1 exchange; skipping it would parse the switched
+        // protocol's bytes as a head.
+        let raw = b"HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\n\r\n";
+        assert_eq!(101, head(raw).unwrap().status);
+    }
+
+    #[test]
+    fn a_folded_line_before_any_field_is_malformed() {
+        let raw = b"HTTP/1.1 200 OK\r\n  orphaned\r\n\r\n";
+        let err = head(raw).unwrap_err();
+        assert!(err.to_string().contains("malformed header line"), "{err}");
     }
 }

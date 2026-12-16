@@ -4,7 +4,7 @@ HTTP/1.1 and TLS over WTP: the HTTP/HTTPS layer of a [Wayfarer](https://github.c
 proxy, as a library and a command.
 
 ```sh
-cargo test                        # 17 unit tests, and 6 end-to-end runs against a real relay
+cargo test                        # 32 unit tests, 4 command, and 11 end-to-end runs against a real relay
 cargo clippy --all-targets        # must be clean; clippy::all is denied
 cargo run -- fetch https://example.com/
 ```
