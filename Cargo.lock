@@ -355,7 +355,7 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
 name = "wayfarer-http"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "base64",
  "flate2",
@@ -451,8 +451,8 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "wtp"
-version = "1.1.0"
-source = "git+https://github.com/getwtp/translator?tag=v1.1.0#176e9a2b7d88e5f64b9fa56ebaaf5f3c8284de30"
+version = "1.3.0"
+source = "git+https://github.com/getwtp/translator?tag=v1.3.0#baa00abf60855f27b2bde3c699fe9d2b8c1818c0"
 
 [[package]]
 name = "yasna"

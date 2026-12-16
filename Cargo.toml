@@ -1,6 +1,6 @@
 [package]
 name = "wayfarer-http"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "HTTP/1.1 and TLS over WTP: the HTTP/HTTPS layer of a Wayfarer proxy"
 license = "AGPL-3.0-only"
@@ -14,7 +14,7 @@ name = "wayfarer"
 path = "src/main.rs"
 
 [dependencies]
-wtp = { git = "https://github.com/getwtp/translator", tag = "v1.1.0" }
+wtp = { git = "https://github.com/getwtp/translator", tag = "v1.3.0" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
 sha1 = "0.10"

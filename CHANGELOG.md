@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 1.2.0 — 2026-12-15
+
+A minor release because there is new public API: `Limits`, `Options` carrying
+`Timeouts`, `fetch_with_options`, `Options::roots` and `Response.url`. The rest
+is the HTTP/1.1 layer refusing what it cannot represent honestly — a truncated
+chunked body, a conflicting `Content-Length`, an interim response taken for the
+answer, a head that claims a body the caller does not hold — and a TLS path that
+is now exercised end to end, which nothing did before.
 
 - The request target is always origin-form: `Url::parse` splits the authority,
   path and query explicitly and drops the fragment before either is chosen, so
@@ -64,6 +71,10 @@
   head, 256 headers, and the same cap on a decompressed gzip body), so a huge
   chunk size is an `io::Error` instead of an allocation abort. `fetch_with`
   takes limits per call, and `wayfarer fetch --max-body` sets the body cap.
+- `wtp` is pinned at `v1.3.0`, the translator release that adds
+  `waf_peer_error` and `waf_pending_output_len`. Nothing in this crate calls
+  either yet; the pin moves so that the layer is tested against the wire core
+  the rest of the organisation pins.
 
 ## 1.1.0 — 2026-12-15
 
