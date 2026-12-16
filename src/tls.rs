@@ -35,10 +35,20 @@ fn config() -> Arc<ClientConfig> {
 
 pub type Stream = StreamOwned<ClientConnection, Sock>;
 
+/// The name a handshake is made for: a DNS name, or an IP literal without the
+/// brackets URL syntax puts around it.
+fn server_name(host: &str) -> io::Result<ServerName<'static>> {
+    ServerName::try_from(host.to_string()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("bad server name: {host}"),
+        )
+    })
+}
+
 /// Wraps `sock` in TLS for `host` and completes the handshake.
 pub fn connect(sock: Sock, host: &str) -> io::Result<Stream> {
-    let name = ServerName::try_from(host.to_string())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad server name"))?;
+    let name = server_name(host)?;
     let conn = ClientConnection::new(config(), name)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
@@ -48,4 +58,24 @@ pub fn connect(sock: Sock, host: &str) -> io::Result<Stream> {
         conn.complete_io(sock)?;
     }
     Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_ipv6_host_is_a_server_name_but_its_brackets_are_not() {
+        // The URL parser hands over the address itself, so a bracketed literal
+        // is a bug somewhere else; keeping both cases pinned says which.
+        assert!(matches!(
+            server_name("::1").unwrap(),
+            ServerName::IpAddress(_)
+        ));
+        assert!(matches!(
+            server_name("example.com").unwrap(),
+            ServerName::DnsName(_)
+        ));
+        assert!(server_name("[::1]").is_err());
+    }
 }

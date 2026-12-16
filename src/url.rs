@@ -36,12 +36,36 @@ impl Url {
             None => path.to_string(),
         };
 
-        let (host, port) = match authority.rsplit_once(':') {
-            Some((h, p)) if !h.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
-                let port = p.parse().map_err(|_| format!("bad port: {p}"))?;
-                (h.to_string(), port)
+        // Credentials are not part of the host. A link or a redirect may carry
+        // `user:pw@`, and handing that to the relay asks it to dial a name that
+        // cannot resolve, which fails as a dial error rather than as the URL
+        // error it is. Nothing here sends `Authorization`, so the userinfo is
+        // dropped rather than turned into a header.
+        let host_port = match authority.rsplit_once('@') {
+            Some((_, after)) => after,
+            None => authority,
+        };
+        let (host, port) = if let Some(literal) = host_port.strip_prefix('[') {
+            let (inside, after) = literal
+                .split_once(']')
+                .ok_or_else(|| format!("unterminated IPv6 literal: {host_port}"))?;
+            let port = match after {
+                "" => default_port,
+                rest => parse_port(
+                    rest.strip_prefix(':')
+                        .ok_or_else(|| format!("bad authority: {host_port}"))?,
+                )?,
+            };
+            // A bracket is syntax around the literal: the dial and the TLS
+            // server name both take the address itself.
+            (inside.to_string(), port)
+        } else if host_port.matches(':').count() > 1 {
+            return Err(format!("IPv6 literals need brackets: {host_port}"));
+        } else {
+            match host_port.rsplit_once(':') {
+                Some((h, p)) => (h.to_string(), parse_port(p)?),
+                None => (host_port.to_string(), default_port),
             }
-            _ => (authority.to_string(), default_port),
         };
         if host.is_empty() {
             return Err("empty host".to_string());
@@ -59,12 +83,19 @@ impl Url {
         })
     }
 
+    /// The authority as it goes on the wire: an IPv6 literal keeps the brackets
+    /// the host field does not carry.
     pub fn authority(&self) -> String {
         let default = if self.scheme == "https" { 443 } else { 80 };
-        if self.port == default {
-            self.host.clone()
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
         } else {
-            format!("{}:{}", self.host, self.port)
+            self.host.clone()
+        };
+        if self.port == default {
+            host
+        } else {
+            format!("{host}:{}", self.port)
         }
     }
 }
@@ -73,6 +104,13 @@ impl std::fmt::Display for Url {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}://{}{}", self.scheme, self.authority(), self.path)
     }
+}
+
+/// A port is decimal and nothing else: `host:abc` is a mistake to report, not a
+/// host name with a colon in it.
+fn parse_port(text: &str) -> Result<u16, String> {
+    text.parse::<u16>()
+        .map_err(|_| format!("bad port: {text:?}"))
 }
 
 /// Splits an origin-form target into its path and query, keeping a query that is
@@ -129,6 +167,38 @@ mod tests {
         ] {
             assert_eq!(Url::parse(url).unwrap().path, target, "{url}");
         }
+    }
+
+    #[test]
+    fn drops_userinfo_before_the_host() {
+        let u = Url::parse("https://user:pw@example.com/x").unwrap();
+        assert_eq!(u.host, "example.com");
+        assert_eq!(u.port, 443);
+        assert_eq!(u.path, "/x");
+        assert_eq!(u.authority(), "example.com");
+    }
+
+    #[test]
+    fn an_ipv6_literal_loses_its_brackets_for_the_dial_and_keeps_them_on_the_wire() {
+        let u = Url::parse("http://[::1]:8080/").unwrap();
+        assert_eq!(u.host, "::1");
+        assert_eq!(u.port, 8080);
+        assert_eq!(u.authority(), "[::1]:8080");
+        assert_eq!(u.to_string(), "http://[::1]:8080/");
+
+        let v = Url::parse("https://[2001:db8::1]/a?b").unwrap();
+        assert_eq!(v.host, "2001:db8::1");
+        assert_eq!(v.port, 443);
+        assert_eq!(v.authority(), "[2001:db8::1]");
+        assert_eq!(v.path, "/a?b");
+    }
+
+    #[test]
+    fn refuses_an_authority_it_cannot_dial() {
+        assert!(Url::parse("http://::1/").is_err(), "unbracketed literal");
+        assert!(Url::parse("http://[::1/").is_err(), "unterminated literal");
+        assert!(Url::parse("http://example.com:notaport/").is_err());
+        assert!(Url::parse("http://example.com:/").is_err());
     }
 
     #[test]

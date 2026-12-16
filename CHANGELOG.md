@@ -8,6 +8,13 @@
   directly after the authority is not a path, and a query on a bare authority
   is `/?q` rather than `?q`. An end-to-end case asserts the request line the
   origin receives.
+- `Url::parse` drops userinfo before choosing the host, and recognises an IPv6
+  literal by its brackets: `https://user:pw@example.com/x` dials `example.com`
+  instead of `user:pw@example.com`, and `http://[::1]:8080/` dials `::1`, so an
+  IPv6 target now reaches the TLS layer as an IP address instead of a bracketed
+  name `ServerName` refuses. The host keeps no brackets; the `Host` header and
+  `Display` put them back. A port that is not decimal, and an unbracketed IPv6
+  literal, are errors rather than part of the host name.
 - `wayfarer fetch` rejects an option it does not know and a second URL
   instead of taking either as the URL, `--help` exits 0, and the summary line
   prints the URL the body came from after redirects. `Response` carries that
