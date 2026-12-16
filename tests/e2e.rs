@@ -190,6 +190,31 @@ fn a_gzip_body_comes_back_with_a_head_that_describes_it() {
 }
 
 #[test]
+fn an_interim_response_is_skipped_for_the_real_one() {
+    let web = free_port();
+    let relay_port = free_port();
+    let server = serve(
+        web,
+        vec![
+            "HTTP/1.1 103 Early Hints\r\nlink: </style.css>; rel=preload\r\n\r\n\
+             HTTP/1.1 200 OK\r\ncontent-length: 11\r\nconnection: close\r\n\r\nhello world"
+                .to_string(),
+        ],
+    );
+    let relay = start_relay(relay_port, web);
+
+    let url = Url::parse(&format!("http://127.0.0.1:{web}/")).unwrap();
+    let response = fetch(&format!("127.0.0.1:{relay_port}"), &url).expect("fetch failed");
+
+    assert_eq!(200, response.status);
+    assert_eq!(b"hello world", &response.body[..]);
+    assert_eq!(None, response.header("link"));
+
+    stop(relay);
+    server.join().unwrap();
+}
+
+#[test]
 fn follows_a_redirect() {
     let web = free_port();
     let relay_port = free_port();

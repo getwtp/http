@@ -357,10 +357,33 @@ fn malformed_header(line: &str) -> io::Error {
     )
 }
 
+/// Reads the response head, skipping interim `1xx` responses: a `100 Continue`
+/// or a `103 Early Hints` is followed by the head the caller asked for, and
+/// returning one as the answer leaves the real response unread in the stream.
+///
+/// `101 Switching Protocols` is not skipped, because it ends the HTTP/1.1
+/// exchange rather than preceding another head; this crate sends no `Upgrade`
+/// and never parses what follows a switch.
 fn read_head<R: BufRead>(reader: &mut R, limits: &Limits) -> io::Result<Head> {
+    // One budget for the whole chain: an interim head is as attacker-controlled
+    // as the final one, so an unbounded count of them must not be free.
     let mut budget = limits.max_head;
+    loop {
+        let head = read_one_head(reader, limits, &mut budget)?;
+        if (100..200).contains(&head.status) && head.status != 101 {
+            continue;
+        }
+        return Ok(head);
+    }
+}
+
+fn read_one_head<R: BufRead>(
+    reader: &mut R,
+    limits: &Limits,
+    budget: &mut usize,
+) -> io::Result<Head> {
     let mut bytes = Vec::new();
-    read_line_limited(reader, &mut bytes, &mut budget)?;
+    read_line_limited(reader, &mut bytes, budget)?;
     let status_line = String::from_utf8_lossy(&bytes);
     let status_line = status_line.trim_end();
     let mut parts = status_line.splitn(3, ' ');
@@ -380,7 +403,7 @@ fn read_head<R: BufRead>(reader: &mut R, limits: &Limits) -> io::Result<Head> {
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut bytes = Vec::new();
     loop {
-        if read_line_limited(reader, &mut bytes, &mut budget)? == 0 {
+        if read_line_limited(reader, &mut bytes, budget)? == 0 {
             break;
         }
         let line = String::from_utf8_lossy(&bytes);
@@ -701,6 +724,32 @@ mod tests {
         let err = head(raw).unwrap_err();
         assert_eq!(io::ErrorKind::InvalidData, err.kind());
         assert!(err.to_string().contains("malformed header line"), "{err}");
+    }
+
+    #[test]
+    fn skips_an_interim_response_before_the_real_head() {
+        // Cloudflare and others send 103 Early Hints before the head; reading it
+        // as the answer returned a 103 with no body and left the 200 unread.
+        let raw = b"HTTP/1.1 103 Early Hints\r\nlink: </a.css>; rel=preload\r\n\r\n\
+                    HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nhi";
+        let head = head(raw).unwrap();
+        assert_eq!(200, head.status);
+        assert_eq!(head.headers.len(), 1);
+        assert_eq!(head.headers[0].0, "content-length");
+    }
+
+    #[test]
+    fn skips_a_continue_before_the_real_head() {
+        let raw = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nhi";
+        assert_eq!(200, head(raw).unwrap().status);
+    }
+
+    #[test]
+    fn a_switching_protocols_head_is_final() {
+        // 101 ends the HTTP/1.1 exchange; skipping it would parse the switched
+        // protocol's bytes as a head.
+        let raw = b"HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\n\r\n";
+        assert_eq!(101, head(raw).unwrap().status);
     }
 
     #[test]

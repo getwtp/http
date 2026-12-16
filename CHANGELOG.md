@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- An interim `1xx` response (`100 Continue`, `103 Early Hints`) is skipped and
+  the final head is returned, instead of the interim one being taken as the
+  answer with the real response left unread. Interim heads share the head
+  budget; `101 Switching Protocols` is returned as final.
 - A gzip body is returned with a head that describes it: `content-encoding`
   is removed and a declared `content-length` is corrected to the decoded
   length, so the head no longer claims the caller holds a compressed body.
