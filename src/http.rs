@@ -190,7 +190,7 @@ fn fetch_once(relay: &str, url: &Url, limits: Limits) -> io::Result<Response> {
     let Head {
         status,
         reason,
-        headers,
+        mut headers,
     } = stage(read_head(&mut stream, &limits), "headers")?;
     let mut ttfb = None;
 
@@ -256,6 +256,16 @@ fn fetch_once(relay: &str, url: &Url, limits: Limits) -> io::Result<Response> {
         .map(|(_, v)| v.to_ascii_lowercase());
     if encoding.as_deref() == Some("gzip") {
         body = stage(gunzip(&body, limits.max_body), "gzip body")?;
+        // The head goes back out describing the bytes the caller now holds: the
+        // body is no longer encoded, so no encoding is claimed, and a declared
+        // length is corrected to the decoded one instead of describing the
+        // compressed stream it came from.
+        headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-encoding"));
+        for (name, value) in headers.iter_mut() {
+            if name.eq_ignore_ascii_case("content-length") {
+                *value = body.len().to_string();
+            }
+        }
     }
 
     Ok(Response {

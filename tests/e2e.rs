@@ -154,6 +154,42 @@ fn a_latin1_field_value_and_a_folded_field_arrive_whole() {
 }
 
 #[test]
+fn a_gzip_body_comes_back_with_a_head_that_describes_it() {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+    encoder.write_all(b"hello world").unwrap();
+    let compressed = encoder.finish().unwrap();
+
+    let web = free_port();
+    let relay_port = free_port();
+    let mut response = format!(
+        "HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n",
+        compressed.len()
+    )
+    .into_bytes();
+    response.extend_from_slice(&compressed);
+    let server = serve_bytes(web, vec![response]);
+    let relay = start_relay(relay_port, web);
+
+    let url = Url::parse(&format!("http://127.0.0.1:{web}/")).unwrap();
+    let response = fetch(&format!("127.0.0.1:{relay_port}"), &url).expect("fetch failed");
+
+    assert_eq!(b"hello world", &response.body[..]);
+    assert_eq!(None, response.header("content-encoding"));
+    assert_eq!(
+        Some(response.body.len().to_string()),
+        response.header("content-length").map(str::to_string),
+        "the declared length must describe the bytes the caller holds"
+    );
+
+    stop(relay);
+    server.join().unwrap();
+}
+
+#[test]
 fn follows_a_redirect() {
     let web = free_port();
     let relay_port = free_port();

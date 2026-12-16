@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A gzip body is returned with a head that describes it: `content-encoding`
+  is removed and a declared `content-length` is corrected to the decoded
+  length, so the head no longer claims the caller holds a compressed body.
 - The response head is read as bytes and field values are decoded lossily, so a
   value carrying `obs-text` (0x80–0xFF) no longer fails the whole fetch. A
   folded (obs-fold) header line is unfolded into the field above it, with the
