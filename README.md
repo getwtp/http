@@ -50,8 +50,37 @@ let two_gib = Limits { max_body: 2 << 30, ..Limits::default() };
 let response = fetch_with("127.0.0.1:8081", &url, two_gib)?;
 ```
 
+## Deadlines
+
+A relay that accepts the connection and then stops forwarding is a deadline, not
+a wait: `fetch` uses [`Timeouts::default()`] and a stall is an
+`io::ErrorKind::TimedOut` error rather than a hang.
+
+| Timeout | Default | Bounds |
+| --- | --- | --- |
+| `connect` | 10 s | TCP connect to the relay, the WebSocket upgrade and the WTP handshake |
+| `tls` | 15 s | silence while the TLS handshake runs |
+| `read` | 30 s | silence once the request is on the wire |
+| `total` | 300 s | the whole fetch, redirects included |
+
+All but `total` are idle deadlines, so a transfer that keeps arriving is never
+cut off. To wait longer, say so per call:
+
+```rust
+use std::time::Duration;
+use wayfarer_http::{fetch_with_options, Options, Timeouts};
+
+let patient = Options {
+    timeouts: Timeouts { read: Duration::from_secs(120), ..Timeouts::default() },
+    ..Options::default()
+};
+let response = fetch_with_options("127.0.0.1:8081", &url, &patient)?;
+```
+
 ## Consuming it
 
-As a library: `wayfarer_http::{fetch, fetch_with, Limits, Url}`. As a command:
-`wayfarer fetch <url>` — the binary keeps the product's name, the crate is named
-for what it is. `wayfarer fetch --max-body <bytes>` raises the body cap.
+As a library: `wayfarer_http::{fetch, fetch_with, fetch_with_options, Limits,
+Options, Timeouts, Url}`. As a command: `wayfarer fetch <url>` — the binary keeps
+the product's name, the crate is named for what it is. `wayfarer fetch
+--max-body <bytes>` raises the body cap and `--timeout <secs>` sets the
+whole-fetch deadline.

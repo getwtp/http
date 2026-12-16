@@ -3,6 +3,7 @@
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::time::{Duration, Instant};
 
+use crate::deadline::{Deadline, Timeouts};
 use crate::socket::{Conn, Sock};
 use crate::tls;
 use crate::url::Url;
@@ -46,6 +47,29 @@ impl Default for Limits {
             max_headers: 256,
         }
     }
+}
+
+/// The whole policy of one fetch: what it may allocate and how long it may
+/// wait.
+///
+/// The defaults are [`Limits::default`] and [`Timeouts::default`]. A caller that
+/// needs more of either says so here, per call:
+///
+/// ```
+/// # use std::time::Duration;
+/// # use wayfarer_http::{Options, Timeouts};
+/// let patient = Options {
+///     timeouts: Timeouts {
+///         read: Duration::from_secs(120),
+///         ..Timeouts::default()
+///     },
+///     ..Options::default()
+/// };
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct Options {
+    pub limits: Limits,
+    pub timeouts: Timeouts,
 }
 
 /// Most bytes of one chunk-size line, extensions included.
@@ -127,17 +151,34 @@ fn stage<T>(r: io::Result<T>, name: &'static str) -> io::Result<T> {
 }
 
 /// Follows redirects, up to `MAX_REDIRECTS`, and returns the final response,
-/// within the default [`Limits`].
+/// within [`Options::default`].
 pub fn fetch(relay: &str, url: &Url) -> io::Result<Response> {
-    fetch_with(relay, url, Limits::default())
+    fetch_with_options(relay, url, &Options::default())
 }
 
 /// Follows redirects, up to `MAX_REDIRECTS`, and returns the final response,
-/// refusing to allocate more than `limits` allows.
+/// within the default [`Timeouts`] and refusing to allocate more than `limits`.
 pub fn fetch_with(relay: &str, url: &Url, limits: Limits) -> io::Result<Response> {
+    fetch_with_options(
+        relay,
+        url,
+        &Options {
+            limits,
+            ..Options::default()
+        },
+    )
+}
+
+/// Follows redirects, up to `MAX_REDIRECTS`, and returns the final response,
+/// under one policy for the bytes it may allocate and the time it may spend.
+///
+/// The whole-fetch deadline starts here and covers every redirect, so a chain
+/// of slow hops cannot outlast `options.timeouts.total`.
+pub fn fetch_with_options(relay: &str, url: &Url, options: &Options) -> io::Result<Response> {
+    let deadline = Deadline::after(options.timeouts.total);
     let mut current = url.clone();
     for _ in 0..=MAX_REDIRECTS {
-        let response = fetch_once(relay, &current, limits)?;
+        let response = fetch_once(relay, &current, options, deadline)?;
         if !(300..400).contains(&(response.status as u32)) {
             return Ok(response);
         }
@@ -252,17 +293,27 @@ fn remove_dot_segments(path: &str) -> String {
     out
 }
 
-fn fetch_once(relay: &str, url: &Url, limits: Limits) -> io::Result<Response> {
+fn fetch_once(
+    relay: &str,
+    url: &Url,
+    options: &Options,
+    deadline: Deadline,
+) -> io::Result<Response> {
+    let limits = options.limits;
     let start = Instant::now();
 
-    let conn = stage(Conn::open(relay), "connect")?;
+    let conn = stage(Conn::open(relay, options.timeouts, deadline), "connect")?;
     let connect = start.elapsed();
 
     let sock = stage(conn.open_stream(&url.host, url.port), "open stream")?;
 
     let tls_start = Instant::now();
     let stream = if url.scheme == "https" {
-        Transport::Tls(Box::new(stage(tls::connect(sock, &url.host), "tls")?))
+        let handshake = options.timeouts.tls.min(deadline.remaining()?);
+        Transport::Tls(Box::new(stage(
+            tls::connect(sock, &url.host, handshake),
+            "tls",
+        )?))
     } else {
         Transport::Plain(Box::new(sock))
     };

@@ -10,23 +10,31 @@ use std::time::Duration;
 use wtp::{Client, Config, ConnectOpts, StreamId};
 
 use crate::carrier::Carrier;
+use crate::deadline::{stalled, Deadline, Timeouts};
 
 pub struct Conn {
     client: Client,
     carrier: Carrier,
+    timeouts: Timeouts,
+    deadline: Deadline,
 }
 
 impl Conn {
-    /// Connects to the relay and completes the WTP handshake.
-    pub fn open(relay: &str) -> io::Result<Self> {
-        let carrier = Carrier::connect(relay)?;
+    /// Connects to the relay and completes the WTP handshake, within `timeouts`
+    /// and whatever is left of the whole fetch's deadline.
+    pub fn open(relay: &str, timeouts: Timeouts, deadline: Deadline) -> io::Result<Self> {
+        let limit = timeouts.connect.min(deadline.remaining()?);
+        let carrier = Carrier::connect(relay, limit)?;
         let mut conn = Self {
             client: Client::new(Config::default()),
             carrier,
+            timeouts,
+            deadline,
         };
         conn.pump_out()?;
         while !conn.client.is_ready() {
-            conn.pump_in()?;
+            conn.arm(timeouts.connect)?;
+            conn.pump_in().map_err(|e| stalled(e, "the relay", limit))?;
         }
         Ok(conn)
     }
@@ -37,11 +45,20 @@ impl Conn {
             .open(host, port, ConnectOpts::default())
             .map_err(to_io)?;
         self.pump_out()?;
+        let stall = self.timeouts.read;
         Ok(Sock {
             conn: self,
             id,
             eof: false,
+            stall,
         })
+    }
+
+    /// Applies `limit`, cut down to what is left of the whole fetch's budget, to
+    /// the socket, so that nothing here blocks past the deadline.
+    fn arm(&mut self, limit: Duration) -> io::Result<()> {
+        let limit = limit.min(self.deadline.remaining()?);
+        self.carrier.set_timeout(limit)
     }
 
     fn pump_out(&mut self) -> io::Result<()> {
@@ -67,6 +84,9 @@ pub struct Sock {
     conn: Conn,
     id: StreamId,
     eof: bool,
+    /// The longest silence this stream tolerates. The TLS handshake lowers it
+    /// while it runs; it never rises past what is left of the whole fetch.
+    stall: Duration,
 }
 
 impl Sock {
@@ -78,6 +98,24 @@ impl Sock {
     pub fn fin(&mut self) -> io::Result<()> {
         self.conn.client.fin(self.id).map_err(to_io)?;
         self.conn.pump_out()
+    }
+
+    /// Sets the silence tolerated from here on, for a stage with its own limit.
+    pub(crate) fn set_stall(&mut self, limit: Duration) {
+        self.stall = limit;
+    }
+
+    /// Restores the deadline an ordinary transfer runs under.
+    pub(crate) fn reset_stall(&mut self) {
+        self.stall = self.conn.timeouts.read;
+    }
+
+    /// Applies the current deadline to the socket and returns it, so a stall can
+    /// name the limit that expired.
+    fn arm(&mut self) -> io::Result<Duration> {
+        let limit = self.stall.min(self.conn.deadline.remaining()?);
+        self.conn.carrier.set_timeout(limit)?;
+        Ok(limit)
     }
 }
 
@@ -98,7 +136,12 @@ impl Read for Sock {
                     self.conn.pump_out()?;
                     return Ok(n);
                 }
-                Err(e) if e.code == 0 => self.conn.pump_in()?,
+                Err(e) if e.code == 0 => {
+                    let limit = self.arm()?;
+                    self.conn
+                        .pump_in()
+                        .map_err(|e| stalled(e, "the relay", limit))?;
+                }
                 Err(e) => return Err(to_io(e)),
             }
         }
@@ -111,8 +154,12 @@ impl Write for Sock {
             match self.conn.client.write(self.id, data) {
                 Ok(0) => {
                     // Out of credit: drain what we have, then wait for a WINDOW.
+                    // A relay that never grants one is a deadline, not a spin.
                     self.conn.pump_out()?;
-                    self.conn.pump_in()?;
+                    let limit = self.arm()?;
+                    self.conn
+                        .pump_in()
+                        .map_err(|e| stalled(e, "the relay", limit))?;
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 Ok(n) => {

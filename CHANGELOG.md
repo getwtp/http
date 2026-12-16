@@ -18,6 +18,16 @@
 - The request head is built by one function and announces
   `User-Agent: wayfarer/<crate version>`, taken from `CARGO_PKG_VERSION`, so the
   string follows the release instead of saying `0.1`.
+- Every stage of a fetch has a deadline. `Timeouts` bounds the connect (TCP,
+  WebSocket upgrade and WTP handshake, 10 s), the TLS handshake (15 s of
+  silence), silence once the request is on the wire (30 s) and the whole fetch
+  across redirects (300 s); each is applied as a socket read and write timeout
+  cut down to what the whole-fetch deadline has left, and the exhausted credit
+  loop in `Sock::write` waits on that deadline instead of spinning. A relay
+  that accepts and stops forwarding is now `io::ErrorKind::TimedOut` rather than
+  a hang. `Options` carries the timeouts beside the `Limits`, `fetch` and
+  `fetch_with` keep their signatures, `fetch_with_options` takes the policy per
+  call, and `wayfarer fetch --timeout <secs>` sets the whole-fetch budget.
 - `wayfarer fetch` rejects an option it does not know and a second URL
   instead of taking either as the URL, `--help` exits 0, and the summary line
   prints the URL the body came from after redirects. `Response` carries that

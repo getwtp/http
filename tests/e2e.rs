@@ -3,7 +3,7 @@
 //! The relay is the Node reference implementation, spawned as a child process,
 //! because that is what the client will actually talk to.
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command};
@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use wayfarer_http::{fetch, fetch_with, Limits, Url};
+use wayfarer_http::{fetch, fetch_with, fetch_with_options, Limits, Options, Timeouts, Url};
 
 fn free_port() -> u16 {
     // `bind(0)` hands out a port and then lets it go, so the next `bind(0)` in a
@@ -469,4 +469,99 @@ fn a_body_over_the_limit_is_an_error_until_the_caller_raises_it() {
 
     stop(relay);
     server.join().unwrap();
+}
+
+/// Accepts one connection and then says nothing for ten seconds. Both stalls
+/// below leave the socket open, so the client is waiting rather than reading an
+/// end-of-stream.
+fn hold_silently(port: u16) -> thread::JoinHandle<()> {
+    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        thread::sleep(Duration::from_secs(10));
+        drop(socket);
+    })
+}
+
+#[test]
+fn a_stalled_origin_times_out_instead_of_hanging() {
+    let web = free_port();
+    let relay_port = free_port();
+    let server = hold_silently(web);
+    let relay = start_relay(relay_port, &[web]);
+
+    let url = Url::parse(&format!("http://127.0.0.1:{web}/")).unwrap();
+    let options = Options {
+        timeouts: Timeouts {
+            read: Duration::from_millis(300),
+            ..Timeouts::default()
+        },
+        ..Options::default()
+    };
+
+    let start = Instant::now();
+    let err = fetch_with_options(&format!("127.0.0.1:{relay_port}"), &url, &options)
+        .expect_err("a silent origin must not look like a response");
+    let elapsed = start.elapsed();
+
+    assert_eq!(io::ErrorKind::TimedOut, err.kind(), "{err}");
+    assert!(err.to_string().contains("timed out"), "{err}");
+    assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+
+    stop(relay);
+    drop(server);
+}
+
+#[test]
+fn a_relay_that_never_answers_the_upgrade_times_out_at_connect() {
+    let relay_port = free_port();
+    let silent = hold_silently(relay_port);
+
+    let url = Url::parse("http://127.0.0.1:1/").unwrap();
+    let options = Options {
+        timeouts: Timeouts {
+            connect: Duration::from_millis(300),
+            ..Timeouts::default()
+        },
+        ..Options::default()
+    };
+
+    let start = Instant::now();
+    let err = fetch_with_options(&format!("127.0.0.1:{relay_port}"), &url, &options)
+        .expect_err("a relay that accepts and says nothing must not be waited on");
+    let elapsed = start.elapsed();
+
+    assert_eq!(io::ErrorKind::TimedOut, err.kind(), "{err}");
+    assert!(err.to_string().contains("connect"), "{err}");
+    assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+
+    drop(silent);
+}
+
+#[test]
+fn the_whole_fetch_is_bounded_even_when_each_stage_is_not() {
+    let web = free_port();
+    let relay_port = free_port();
+    let server = hold_silently(web);
+    let relay = start_relay(relay_port, &[web]);
+
+    let url = Url::parse(&format!("http://127.0.0.1:{web}/")).unwrap();
+    let options = Options {
+        timeouts: Timeouts {
+            total: Duration::from_millis(300),
+            ..Timeouts::default()
+        },
+        ..Options::default()
+    };
+
+    let start = Instant::now();
+    let err = fetch_with_options(&format!("127.0.0.1:{relay_port}"), &url, &options)
+        .expect_err("the whole fetch has a deadline of its own");
+    let elapsed = start.elapsed();
+
+    assert_eq!(io::ErrorKind::TimedOut, err.kind(), "{err}");
+    assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+
+    stop(relay);
+    drop(server);
 }

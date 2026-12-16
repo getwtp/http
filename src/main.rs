@@ -2,8 +2,9 @@
 
 use std::io::Write;
 use std::process::ExitCode;
+use std::time::Duration;
 
-use wayfarer_http::{fetch_with, Limits, Url};
+use wayfarer_http::{fetch_with_options, Options, Url};
 
 const USAGE: &str = "\
 usage: wayfarer fetch <url> [options]
@@ -13,6 +14,7 @@ options:
   --body                write the response body to stdout
   --out <path>          write the response body to a file
   --max-body <bytes>    most body to accept (default 64 MiB)
+  --timeout <secs>      give up on the whole fetch after this long (default 300)
 ";
 
 fn main() -> ExitCode {
@@ -34,7 +36,7 @@ fn main() -> ExitCode {
     let mut relay = "127.0.0.1:8081".to_string();
     let mut show_body = false;
     let mut out_path = None;
-    let mut limits = Limits::default();
+    let mut options = Options::default();
 
     let mut i = 1;
     while i < args.len() {
@@ -67,9 +69,19 @@ fn main() -> ExitCode {
             "--max-body" => {
                 i += 1;
                 match args.get(i).and_then(|v| v.parse::<usize>().ok()) {
-                    Some(bytes) => limits.max_body = bytes,
+                    Some(bytes) => options.limits.max_body = bytes,
                     None => {
                         eprintln!("--max-body needs a byte count");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--timeout" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<u64>().ok()) {
+                    Some(secs) => options.timeouts.total = Duration::from_secs(secs),
+                    None => {
+                        eprintln!("--timeout needs a number of seconds");
                         return ExitCode::from(2);
                     }
                 }
@@ -105,7 +117,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let response = match fetch_with(&relay, &url, limits) {
+    let response = match fetch_with_options(&relay, &url, &options) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("fetch failed: {e}");

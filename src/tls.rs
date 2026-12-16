@@ -1,10 +1,6 @@
-//! TLS over a WTP socket.
-//!
-//! The relay never sees plaintext: the handshake and every record happen here,
-//! inside the client. `rustls` is used with the webpki root store.
-
 use std::io;
 use std::sync::{Arc, Once};
+use std::time::Duration;
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
@@ -46,17 +42,21 @@ fn server_name(host: &str) -> io::Result<ServerName<'static>> {
     })
 }
 
-/// Wraps `sock` in TLS for `host` and completes the handshake.
-pub fn connect(sock: Sock, host: &str) -> io::Result<Stream> {
+/// Wraps `sock` in TLS for `host` and completes the handshake, giving up after
+/// `handshake` of silence rather than waiting on a peer that stopped talking.
+pub fn connect(mut sock: Sock, host: &str, handshake: Duration) -> io::Result<Stream> {
     let name = server_name(host)?;
     let conn = ClientConnection::new(config(), name)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
+    sock.set_stall(handshake);
     let mut stream = StreamOwned::new(conn, sock);
     {
         let StreamOwned { conn, sock } = &mut stream;
         conn.complete_io(sock)?;
     }
+    // The handshake has its own limit; a transfer has the read one.
+    stream.sock.reset_stall();
     Ok(stream)
 }
 

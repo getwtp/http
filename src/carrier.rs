@@ -4,11 +4,14 @@
 //! and masks every frame because that is what a client must do.
 
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use sha1::{Digest, Sha1};
+
+use crate::deadline::{stalled, timed_out};
 
 const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const SUBPROTOCOL: &str = "wayfarer-transport";
@@ -30,16 +33,56 @@ pub struct Carrier {
 }
 
 impl Carrier {
-    /// Opens a WebSocket to `addr` (`host:port`) and completes the upgrade.
-    pub fn connect(addr: &str) -> io::Result<Self> {
-        let tcp = TcpStream::connect(addr)?;
-        tcp.set_nodelay(true)?;
+    /// Opens a WebSocket to `addr` (`host:port`) and completes the upgrade,
+    /// waiting no longer than `limit` to reach the relay or for any one read of
+    /// the upgrade reply.
+    pub fn connect(addr: &str, limit: Duration) -> io::Result<Self> {
+        if limit.is_zero() {
+            return Err(timed_out("no time left to reach the relay"));
+        }
+        let tcp = Self::dial(addr, limit)?;
         let mut me = Self {
             tcp,
             buf: Vec::new(),
         };
-        me.handshake(addr)?;
+        me.handshake(addr)
+            .map_err(|e| stalled(e, "the relay", limit))?;
         Ok(me)
+    }
+
+    fn dial(addr: &str, limit: Duration) -> io::Result<TcpStream> {
+        let addrs = addr
+            .to_socket_addrs()
+            .map_err(|e| io::Error::new(e.kind(), format!("bad relay address {addr}: {e}")))?;
+        let mut refused = None;
+        for candidate in addrs {
+            match TcpStream::connect_timeout(&candidate, limit) {
+                Ok(tcp) => {
+                    tcp.set_nodelay(true)?;
+                    tcp.set_read_timeout(Some(limit))?;
+                    tcp.set_write_timeout(Some(limit))?;
+                    return Ok(tcp);
+                }
+                Err(e) => refused = Some(e),
+            }
+        }
+        Err(match refused {
+            Some(e) => stalled(e, "the relay", limit),
+            None => io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("bad relay address {addr}: it resolves to nothing"),
+            ),
+        })
+    }
+
+    /// Sets how long a read or write may block: the deadline that turns a relay
+    /// which stopped forwarding into an error rather than a hang.
+    pub fn set_timeout(&mut self, limit: Duration) -> io::Result<()> {
+        if limit.is_zero() {
+            return Err(timed_out("no time left to wait for the relay"));
+        }
+        self.tcp.set_read_timeout(Some(limit))?;
+        self.tcp.set_write_timeout(Some(limit))
     }
 
     fn handshake(&mut self, addr: &str) -> io::Result<()> {
