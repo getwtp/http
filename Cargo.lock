@@ -451,8 +451,8 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "wtp"
-version = "1.3.0"
-source = "git+https://github.com/getwtp/translator?tag=v1.3.0#baa00abf60855f27b2bde3c699fe9d2b8c1818c0"
+version = "1.7.0"
+source = "git+https://github.com/getwtp/translator?tag=v1.7.0#599e45d15abbc7439f975398444571d6f12bfe06"
 
 [[package]]
 name = "yasna"
