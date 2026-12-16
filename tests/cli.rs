@@ -74,3 +74,37 @@ fn a_timeout_without_a_number_is_an_error() {
         stderr(&out)
     );
 }
+
+#[test]
+fn a_header_without_a_colon_is_an_error() {
+    let out = run(&["fetch", "https://example.com/", "--header", "Range"]);
+
+    assert_eq!(Some(2), out.status.code());
+    assert!(
+        stderr(&out).contains(r#"--header needs "name: value""#),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn a_range_that_is_not_a_byte_range_is_an_error() {
+    let out = run(&["fetch", "https://example.com/", "--range", "bytes"]);
+
+    assert_eq!(Some(2), out.status.code());
+    assert!(
+        stderr(&out).contains("--range needs a byte range"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn help_names_the_fields_and_the_range() {
+    let out = run(&["--help"]);
+
+    assert_eq!(Some(0), out.status.code());
+    for option in ["--header", "--range", "--body", "--out"] {
+        assert!(stdout(&out).contains(option), "{}", stdout(&out));
+    }
+}

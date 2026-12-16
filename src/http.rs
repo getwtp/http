@@ -3,6 +3,8 @@
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::time::{Duration, Instant};
 
+use flate2::read::GzDecoder;
+
 use crate::deadline::{Deadline, Timeouts};
 use crate::socket::{Conn, Sock};
 use crate::tls;
@@ -29,8 +31,9 @@ use crate::url::Url;
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     /// Most bytes of body a response may deliver, after any content decoding.
-    /// A single chunk may not reach past the remaining budget either, so no
-    /// allocation here is sized from one number on the wire.
+    /// The limit is counted as the caller reads, so a body that is never read
+    /// is never charged for, and one that goes past the limit is an error on
+    /// the read that would exceed it.
     pub max_body: usize,
     /// Most bytes of head: the status line, the header lines and any chunked
     /// trailer, all counted together.
@@ -75,14 +78,85 @@ pub struct Options {
     pub roots: Vec<Vec<u8>>,
 }
 
+/// The request to send: where it goes and the headers it carries.
+///
+/// This crate sends one `GET` per fetch. Everything else is the caller's to
+/// set — `Range`, `If-None-Match`, `Authorization`, even `Host` — and a field
+/// the caller sets is sent as written instead of the default this crate would
+/// have used.
+///
+/// ```
+/// # use wayfarer_http::{Request, Url};
+/// let url = Url::parse("http://127.0.0.1:8081/big.bin").unwrap();
+/// let request = Request::get(&url).range(0, Some(1023));
+/// assert_eq!(Some("bytes=0-1023"), request.header_value("range"));
+/// ```
+#[derive(Debug, Clone)]
+pub struct Request {
+    pub url: Url,
+    /// Fields to send, in the order they were added. A name is matched
+    /// case-insensitively against the fields this crate would send anyway
+    /// (`Host`, `User-Agent`, `Accept`, `Accept-Encoding`, `Connection`), and a
+    /// field the caller sets replaces that default rather than repeating it.
+    pub headers: Vec<(String, String)>,
+}
+
+impl Request {
+    /// A `GET` for `url`, carrying the headers this crate sends by default.
+    pub fn get(url: &Url) -> Self {
+        Self {
+            url: url.clone(),
+            headers: Vec::new(),
+        }
+    }
+
+    /// Adds a field, replacing any field of the same name this request already
+    /// carries, so setting `Range` twice sets it once.
+    ///
+    /// Nothing is validated here: a name that is not a token or a value that
+    /// carries a line break is refused when the request is built for the wire,
+    /// because a line break there would write a second request into this one.
+    pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        let name = name.into();
+        self.headers.retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
+        self.headers.push((name, value.into()));
+        self
+    }
+
+    /// Sets `Range: bytes=from-to`, or `bytes=from-` when `to` is `None`.
+    pub fn range(self, from: u64, to: Option<u64>) -> Self {
+        let value = match to {
+            Some(to) => format!("bytes={from}-{to}"),
+            None => format!("bytes={from}-"),
+        };
+        self.header("Range", value)
+    }
+
+    /// The value of the field named `name`, as this request carries it.
+    pub fn header_value(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
 /// Most bytes of one chunk-size line, extensions included.
 const MAX_CHUNK_LINE: usize = 1024;
 
+/// Durations for the stages of a fetch.
+///
+/// These stop where the crate's work stops: at the response head. The body is
+/// the caller's to read, so how long that takes is measured by the caller.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Timings {
+    /// Reaching the relay and completing the WTP handshake.
     pub connect: Duration,
+    /// The TLS handshake, when the target is `https://`.
     pub tls: Duration,
+    /// From the request leaving this client to the response head arriving.
     pub ttfb: Duration,
+    /// The whole fetch to the response head, redirects included.
     pub total: Duration,
 }
 
@@ -116,6 +190,8 @@ impl Write for Transport {
     }
 }
 
+/// One response: the head, the body as a stream to be read, and the timings of
+/// everything up to the head.
 #[derive(Debug)]
 pub struct Response {
     /// The URL the body came from: after redirects, the last one followed,
@@ -124,7 +200,10 @@ pub struct Response {
     pub status: u16,
     pub reason: String,
     pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
+    /// The body, delivered as it arrives. Nothing here is buffered to make a
+    /// signature simpler: a body nobody reads costs nothing, and the first byte
+    /// of a slow response is readable long before the last.
+    pub body: Body,
     pub timings: Timings,
 }
 
@@ -137,16 +216,304 @@ impl Response {
     }
 }
 
-/// The request this crate sends: one `GET`, no body. The `User-Agent` is built
-/// from the crate's own version, so it cannot drift from `Cargo.toml` again.
-fn request_head(url: &Url) -> String {
-    format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: wayfarer/{}\r\nAccept: */*\r\n\
-         Accept-Encoding: gzip\r\nConnection: close\r\n\r\n",
-        url.path,
-        url.authority(),
-        env!("CARGO_PKG_VERSION"),
-    )
+/// A response body, read as it arrives.
+///
+/// `Read` here decodes chunk framing and a `gzip` content coding lazily: a read
+/// returns as soon as bytes reach this client, and the parts of the body that
+/// are still on the wire stay there.
+///
+/// Two failures stay errors, because a short body must never look complete: a
+/// body that ends before its `Content-Length` or before the final chunk is
+/// `UnexpectedEof` on the read that needed the missing bytes, and a body past
+/// `Limits::max_body` is `InvalidData` on the read that would exceed it.
+pub struct Body {
+    inner: Limited<Decoding<BufReader<Transport>>>,
+}
+
+impl Read for Body {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(out)
+    }
+}
+
+impl std::fmt::Debug for Body {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Body")
+            .field("limits", &self.inner.limits)
+            .field("delivered", &self.inner.delivered)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Counts what has been handed to the caller and refuses to hand out more than
+/// the limit.
+///
+/// The limit lives here rather than in the framing because a content coding
+/// changes which bytes are counted, and the decoded body is what the caller
+/// sees and what a gzip bomb inflates.
+struct Limited<R> {
+    inner: R,
+    limits: Limits,
+    delivered: usize,
+}
+
+impl<R: Read> Read for Limited<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let room = self.limits.max_body.saturating_sub(self.delivered);
+        // One byte is read even when the room is gone, so that a body ending
+        // exactly at the limit is an end rather than an error.
+        let want = out.len().min(room.max(1));
+        let n = self.inner.read(&mut out[..want])?;
+        if n > room {
+            return Err(body_over_limit(self.limits.max_body));
+        }
+        self.delivered += n;
+        Ok(n)
+    }
+}
+
+/// A body exactly as it arrived, or expanded from its `gzip` coding.
+enum Decoding<R> {
+    Identity(Framing<R>),
+    Gzip(GzDecoder<Framing<R>>),
+}
+
+impl<R: BufRead> Read for Decoding<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Decoding::Identity(framing) => framing.read(out),
+            Decoding::Gzip(decoder) => decoder.read(out),
+        }
+    }
+}
+
+/// The framing a body arrives in, read lazily.
+struct Framing<R> {
+    reader: R,
+    kind: FramingKind,
+    limits: Limits,
+}
+
+enum FramingKind {
+    /// No body at all: a `204` or a `304`.
+    Empty,
+    /// `Content-Length`: this many bytes, or an error.
+    Fixed(usize),
+    /// `Transfer-Encoding: chunked`.
+    Chunked(Chunked),
+    /// No framing at all: the connection's close ends the body.
+    UntilClose,
+}
+
+#[derive(Default)]
+struct Chunked {
+    /// Bytes of the current chunk still to deliver.
+    left: usize,
+    /// Whether the final chunk and its trailer have been read.
+    done: bool,
+}
+
+impl<R: BufRead> Read for Framing<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let Framing {
+            reader,
+            kind,
+            limits,
+        } = self;
+        match kind {
+            FramingKind::Empty => Ok(0),
+            FramingKind::Fixed(remaining) => {
+                if *remaining == 0 {
+                    return Ok(0);
+                }
+                let want = out.len().min(*remaining);
+                let n = reader.read(&mut out[..want])?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "connection closed before content-length was satisfied",
+                    ));
+                }
+                *remaining -= n;
+                Ok(n)
+            }
+            FramingKind::UntilClose => loop {
+                match reader.read(out) {
+                    Ok(n) => return Ok(n),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    // Many servers close without a TLS close_notify, which
+                    // rustls reports as an unexpected EOF. Tolerating it here is
+                    // safe because there is no length to truncate; where a
+                    // length or chunk framing exists, a short read is an error.
+                    Err(e)
+                        if e.kind() == io::ErrorKind::UnexpectedEof
+                            || e.kind() == io::ErrorKind::ConnectionAborted =>
+                    {
+                        return Ok(0)
+                    }
+                    Err(e) => return Err(e),
+                }
+            },
+            FramingKind::Chunked(state) => read_chunk(reader, state, out, limits),
+        }
+    }
+}
+
+/// One read out of a chunked body: the size line when the previous chunk is
+/// spent, then as much of the chunk as the caller asked for.
+fn read_chunk<R: BufRead>(
+    reader: &mut R,
+    state: &mut Chunked,
+    out: &mut [u8],
+    limits: &Limits,
+) -> io::Result<usize> {
+    if state.done {
+        return Ok(0);
+    }
+    if state.left == 0 {
+        match chunk_size(reader, limits)? {
+            Some(size) => state.left = size,
+            None => {
+                state.done = true;
+                return Ok(0);
+            }
+        }
+    }
+    let want = out.len().min(state.left);
+    let n = reader.read(&mut out[..want])?;
+    if n == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "chunked body ended before the final chunk",
+        ));
+    }
+    state.left -= n;
+    if state.left == 0 {
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf)?;
+        if &crlf != b"\r\n" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "chunk data is not followed by CRLF",
+            ));
+        }
+    }
+    Ok(n)
+}
+
+/// Reads one chunk-size line. `None` means the final chunk (`0`) and its
+/// trailer have been consumed.
+///
+/// A size this client never allocates for: the chunk is streamed, so a header
+/// claiming sixteen terabytes costs the caller nothing until the bytes behind it
+/// arrive, and then the body limit stops them.
+fn chunk_size<R: BufRead>(reader: &mut R, limits: &Limits) -> io::Result<Option<usize>> {
+    let mut line = Vec::new();
+    let mut budget = MAX_CHUNK_LINE;
+    if read_line_limited(reader, &mut line, &mut budget)? == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "chunked body ended before the final chunk",
+        ));
+    }
+    let line = String::from_utf8_lossy(&line);
+    let size_text = line.trim().split(';').next().unwrap_or_default().trim();
+    let size = usize::from_str_radix(size_text, 16).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("bad chunk size: {size_text:?}"),
+        )
+    })?;
+    if size == 0 {
+        skip_trailer(reader, limits.max_head)?;
+        return Ok(None);
+    }
+    Ok(Some(size))
+}
+
+/// Reads the trailer section that follows the final chunk, drawing it down from
+/// the head budget: an unbounded trailer is an unbounded head.
+fn skip_trailer<R: BufRead>(reader: &mut R, max_head: usize) -> io::Result<()> {
+    let mut budget = max_head;
+    loop {
+        let mut trailer = Vec::new();
+        if read_line_limited(reader, &mut trailer, &mut budget)? == 0
+            || trailer.iter().all(|&b| b == b'\r' || b == b'\n')
+        {
+            return Ok(());
+        }
+    }
+}
+
+/// The request this crate sends: one `GET`, with the caller's fields and the
+/// defaults it did not override.
+fn request_head(request: &Request) -> io::Result<String> {
+    let host = request
+        .header_value("host")
+        .map(str::to_string)
+        .unwrap_or_else(|| request.url.authority());
+    let mut head = format!("GET {} HTTP/1.1\r\nHost: {host}\r\n", request.url.path);
+
+    for (name, value) in &request.headers {
+        validate_field(name, value)?;
+        // The host is already on the first line, whether it came from the URL or
+        // from the caller.
+        if name.eq_ignore_ascii_case("host") {
+            continue;
+        }
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+
+    let defaults = [
+        (
+            "User-Agent",
+            format!("wayfarer/{}", env!("CARGO_PKG_VERSION")),
+        ),
+        ("Accept", "*/*".to_string()),
+        ("Accept-Encoding", "gzip".to_string()),
+        // This client holds one exchange open per connection, so the body is
+        // framed by the head or the close; keep-alive would need framing the
+        // origin may not send.
+        ("Connection", "close".to_string()),
+    ];
+    for (name, value) in defaults {
+        if request.header_value(name).is_none() {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+    }
+    head.push_str("\r\n");
+    Ok(head)
+}
+
+/// A field name is a token and a field value is one line. Neither may carry a
+/// line break, or a caller could write a second request into this one.
+fn validate_field(name: &str, value: &str) -> io::Result<()> {
+    let token = !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b));
+    if !token {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{name:?} is not a request header name"),
+        ));
+    }
+    if value
+        .bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b == 0x7f || (b < 0x20 && b != b'\t'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("the {name} header carries a control character"),
+        ));
+    }
+    Ok(())
 }
 
 fn stage<T>(r: io::Result<T>, name: &'static str) -> io::Result<T> {
@@ -155,16 +522,16 @@ fn stage<T>(r: io::Result<T>, name: &'static str) -> io::Result<T> {
 
 /// Follows redirects, up to `MAX_REDIRECTS`, and returns the final response,
 /// within [`Options::default`].
-pub fn fetch(relay: &str, url: &Url) -> io::Result<Response> {
-    fetch_with_options(relay, url, &Options::default())
+pub fn fetch(relay: &str, request: &Request) -> io::Result<Response> {
+    fetch_with_options(relay, request, &Options::default())
 }
 
 /// Follows redirects, up to `MAX_REDIRECTS`, and returns the final response,
-/// within the default [`Timeouts`] and refusing to allocate more than `limits`.
-pub fn fetch_with(relay: &str, url: &Url, limits: Limits) -> io::Result<Response> {
+/// within the default [`Timeouts`] and refusing to deliver more than `limits`.
+pub fn fetch_with(relay: &str, request: &Request, limits: Limits) -> io::Result<Response> {
     fetch_with_options(
         relay,
-        url,
+        request,
         &Options {
             limits,
             ..Options::default()
@@ -173,15 +540,23 @@ pub fn fetch_with(relay: &str, url: &Url, limits: Limits) -> io::Result<Response
 }
 
 /// Follows redirects, up to `MAX_REDIRECTS`, and returns the final response,
-/// under one policy for the bytes it may allocate and the time it may spend.
+/// under one policy for the bytes it may deliver and the time it may spend.
 ///
 /// The whole-fetch deadline starts here and covers every redirect, so a chain
-/// of slow hops cannot outlast `options.timeouts.total`.
-pub fn fetch_with_options(relay: &str, url: &Url, options: &Options) -> io::Result<Response> {
+/// of slow hops cannot outlast `options.timeouts.total`. It stops at the
+/// response head: the body is read afterwards, by the caller, under the read
+/// deadline of the socket it arrived on.
+pub fn fetch_with_options(
+    relay: &str,
+    request: &Request,
+    options: &Options,
+) -> io::Result<Response> {
     let deadline = Deadline::after(options.timeouts.total);
-    let mut current = url.clone();
+    let mut current = request.url.clone();
+    let mut followed = request.clone();
     for _ in 0..=MAX_REDIRECTS {
-        let response = fetch_once(relay, &current, options, deadline)?;
+        followed.url = current.clone();
+        let response = fetch_once(relay, &followed, options, deadline)?;
         if !(300..400).contains(&(response.status as u32)) {
             return Ok(response);
         }
@@ -298,11 +673,12 @@ fn remove_dot_segments(path: &str) -> String {
 
 fn fetch_once(
     relay: &str,
-    url: &Url,
+    request: &Request,
     options: &Options,
     deadline: Deadline,
 ) -> io::Result<Response> {
     let limits = options.limits;
+    let url = &request.url;
     let start = Instant::now();
 
     let conn = stage(Conn::open(relay, options.timeouts, deadline), "connect")?;
@@ -322,103 +698,79 @@ fn fetch_once(
     };
     let tls_time = tls_start.elapsed();
 
+    let head = request_head(request)?;
     let mut stream = BufReader::new(stream);
-    let request = request_head(url);
-    stream.get_mut().write_all(request.as_bytes())?;
+    stream.get_mut().write_all(head.as_bytes())?;
     stream.get_mut().flush()?;
+    let sent = Instant::now();
 
     let Head {
         status,
         reason,
         mut headers,
     } = stage(read_head(&mut stream, &limits), "headers")?;
-    let mut ttfb = None;
+    let ttfb = sent.elapsed();
+    let total = start.elapsed();
 
-    let mut body = Vec::new();
-    let chunked = headers
-        .iter()
-        .any(|(n, v)| n.eq_ignore_ascii_case("transfer-encoding") && v.contains("chunked"));
-    // `transfer-encoding` wins over `content-length`, so a head that declares a
-    // length it does not use is not a framing error.
-    let length = if chunked {
-        None
-    } else {
-        content_length(&headers)?
-    };
+    let chunked = headers.iter().any(|(n, v)| {
+        n.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
+    });
 
-    if chunked {
-        stage(
-            read_chunked(&mut stream, &mut body, &mut ttfb, start, &limits),
-            "chunked body",
-        )?;
-    } else if let Some(len) = length {
+    // A `204` or a `304` has no body however the head is written: a length there
+    // describes the resource, not the bytes this response carries.
+    let kind = if status == 204 || status == 304 {
+        FramingKind::Empty
+    } else if chunked {
+        FramingKind::Chunked(Chunked::default())
+    } else if let Some(len) = content_length(&headers)? {
         if len > limits.max_body {
             return Err(body_over_limit(limits.max_body));
         }
-        let mut buf = [0u8; 16 * 1024];
-        while body.len() < len {
-            let n = stage(stream.read(&mut buf), "body")?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "connection closed before content-length was satisfied",
-                ));
-            }
-            ttfb.get_or_insert_with(|| start.elapsed());
-            body.extend_from_slice(&buf[..n]);
-        }
+        FramingKind::Fixed(len)
     } else {
-        // No framing at all: the connection close is the terminator. Many servers
-        // close without a TLS close_notify, which rustls reports as an unexpected
-        // EOF. Tolerating it here is safe because there is no length to truncate.
-        // Where a length or chunk framing exists, a short read is still an error.
-        let mut buf = [0u8; 16 * 1024];
-        loop {
-            match stream.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if n > limits.max_body - body.len() {
-                        return Err(body_over_limit(limits.max_body));
-                    }
-                    ttfb.get_or_insert_with(|| start.elapsed());
-                    body.extend_from_slice(&buf[..n]);
-                }
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-                Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => break,
-                Err(e) => return Err(e),
-            }
-        }
+        // No framing at all: the connection close is the terminator.
+        FramingKind::UntilClose
+    };
+
+    let gzip = headers.iter().any(|(n, v)| {
+        n.eq_ignore_ascii_case("content-encoding") && v.trim().eq_ignore_ascii_case("gzip")
+    });
+    if gzip {
+        // The head goes back out describing the bytes the caller will hold: the
+        // body is decoded as it is read, so no coding is claimed and no length
+        // is, because a decoded length is not knowable before decoding it.
+        headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-encoding"));
+        headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-length"));
     }
 
-    let encoding = headers
-        .iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case("content-encoding"))
-        .map(|(_, v)| v.to_ascii_lowercase());
-    if encoding.as_deref() == Some("gzip") {
-        body = stage(gunzip(&body, limits.max_body), "gzip body")?;
-        // The head goes back out describing the bytes the caller now holds: the
-        // body is no longer encoded, so no encoding is claimed, and a declared
-        // length is corrected to the decoded one instead of describing the
-        // compressed stream it came from.
-        headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-encoding"));
-        for (name, value) in headers.iter_mut() {
-            if name.eq_ignore_ascii_case("content-length") {
-                *value = body.len().to_string();
-            }
-        }
-    }
+    let framing = Framing {
+        reader: stream,
+        kind,
+        limits,
+    };
+    let decoding = if gzip {
+        Decoding::Gzip(GzDecoder::new(framing))
+    } else {
+        Decoding::Identity(framing)
+    };
 
     Ok(Response {
         url: url.clone(),
         status,
         reason,
         headers,
-        body,
+        body: Body {
+            inner: Limited {
+                inner: decoding,
+                limits,
+                delivered: 0,
+            },
+        },
         timings: Timings {
             connect,
             tls: tls_time,
-            ttfb: ttfb.unwrap_or_else(|| start.elapsed()),
-            total: start.elapsed(),
+            ttfb,
+            total,
         },
     })
 }
@@ -592,97 +944,57 @@ fn body_over_limit(limit: usize) -> io::Error {
     )
 }
 
-/// Expands a gzip body, refusing to decode past `max` bytes: a small stream can
-/// ask for a great deal of memory, and the cap has to come before the alloc.
-fn gunzip(compressed: &[u8], max: usize) -> io::Result<Vec<u8>> {
-    let mut decoded = Vec::new();
-    flate2::read::GzDecoder::new(compressed)
-        .take((max as u64).saturating_add(1))
-        .read_to_end(&mut decoded)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    if decoded.len() > max {
-        return Err(body_over_limit(max));
-    }
-    Ok(decoded)
-}
-
-fn read_chunked<R: BufRead>(
-    reader: &mut R,
-    body: &mut Vec<u8>,
-    ttfb: &mut Option<Duration>,
-    start: Instant,
-    limits: &Limits,
-) -> io::Result<()> {
-    loop {
-        let mut line = Vec::new();
-        let mut line_budget = MAX_CHUNK_LINE;
-        if read_line_limited(reader, &mut line, &mut line_budget)? == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "chunked body ended before the final chunk",
-            ));
-        }
-        let line = String::from_utf8_lossy(&line);
-        let size_text = line.trim().split(';').next().unwrap_or_default().trim();
-        let size = usize::from_str_radix(size_text, 16).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("bad chunk size: {size_text:?}"),
-            )
-        })?;
-        if size == 0 {
-            // Trailer section, ends with a blank line.
-            let mut budget = limits.max_head;
-            loop {
-                let mut trailer = Vec::new();
-                if read_line_limited(reader, &mut trailer, &mut budget)? == 0
-                    || trailer.iter().all(|&b| b == b'\r' || b == b'\n')
-                {
-                    break;
-                }
-            }
-            break;
-        }
-        if size > limits.max_body - body.len() {
-            return Err(body_over_limit(limits.max_body));
-        }
-        let mut chunk = vec![0u8; size];
-        reader.read_exact(&mut chunk)?;
-        ttfb.get_or_insert_with(|| start.elapsed());
-        body.extend_from_slice(&chunk);
-        let mut crlf = [0u8; 2];
-        reader.read_exact(&mut crlf)?;
-        if &crlf != b"\r\n" {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "chunk data is not followed by CRLF",
-            ));
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    /// A body over `raw` bytes, framed and limited as `fetch` would build it: the
+    /// framing and the limit are the same code the wire path uses, minus the
+    /// socket.
+    fn body(
+        raw: &[u8],
+        kind: FramingKind,
+        limits: Limits,
+    ) -> Limited<Decoding<BufReader<Cursor<Vec<u8>>>>> {
+        let framing = Framing {
+            reader: BufReader::new(Cursor::new(raw.to_vec())),
+            kind,
+            limits,
+        };
+        Limited {
+            inner: Decoding::Identity(framing),
+            limits,
+            delivered: 0,
+        }
+    }
 
     fn chunked(raw: &str) -> io::Result<Vec<u8>> {
         chunked_with(raw, Limits::default())
     }
 
     fn chunked_with(raw: &str, limits: Limits) -> io::Result<Vec<u8>> {
-        let mut reader = BufReader::new(Cursor::new(raw));
-        let mut body = Vec::new();
-        let mut ttfb = None;
-        read_chunked(&mut reader, &mut body, &mut ttfb, Instant::now(), &limits)?;
-        Ok(body)
+        let mut body = body(
+            raw.as_bytes(),
+            FramingKind::Chunked(Chunked::default()),
+            limits,
+        );
+        let mut out = Vec::new();
+        body.read_to_end(&mut out)?;
+        Ok(out)
+    }
+
+    fn fixed(raw: &str, len: usize, limits: Limits) -> io::Result<Vec<u8>> {
+        let mut body = body(raw.as_bytes(), FramingKind::Fixed(len), limits);
+        let mut out = Vec::new();
+        body.read_to_end(&mut out)?;
+        Ok(out)
     }
 
     #[test]
     fn the_user_agent_carries_the_crate_version() {
         let url = Url::parse("http://example.com/a").unwrap();
-        let head = request_head(&url);
+        let head = request_head(&Request::get(&url)).unwrap();
         assert!(
             head.contains(&format!(
                 "User-Agent: wayfarer/{}\r\n",
@@ -701,6 +1013,96 @@ mod tests {
     }
 
     #[test]
+    fn a_header_the_caller_sets_is_sent_instead_of_the_default() {
+        let url = Url::parse("http://example.com/a").unwrap();
+        let head = request_head(&Request::get(&url).header("User-Agent", "test/1")).unwrap();
+        assert!(head.contains("User-Agent: test/1\r\n"), "{head}");
+        assert_eq!(
+            1,
+            head.matches("User-Agent:").count(),
+            "the default must not be sent beside the caller's: {head}"
+        );
+    }
+
+    #[test]
+    fn a_host_the_caller_sets_is_the_one_on_the_wire() {
+        let url = Url::parse("http://example.com/a").unwrap();
+        let head = request_head(&Request::get(&url).header("Host", "vhost.test")).unwrap();
+        assert!(head.contains("Host: vhost.test\r\n"), "{head}");
+        assert!(!head.contains("Host: example.com"), "{head}");
+        assert_eq!(1, head.matches("Host:").count(), "{head}");
+    }
+
+    #[test]
+    fn a_range_header_is_bytes_from_to() {
+        let url = Url::parse("http://example.com/a").unwrap();
+        let bounded = Request::get(&url).range(0, Some(4));
+        assert_eq!(Some("bytes=0-4"), bounded.header_value("Range"));
+        let open = Request::get(&url).range(512, None);
+        assert_eq!(Some("bytes=512-"), open.header_value("Range"));
+        assert_eq!(1, request_head(&bounded).unwrap().matches("Range:").count());
+    }
+
+    #[test]
+    fn a_header_with_a_line_break_is_refused() {
+        let url = Url::parse("http://example.com/a").unwrap();
+        let injected = Request::get(&url).header("X-Note", "one\r\nHost: other.test");
+        let err = request_head(&injected).unwrap_err();
+        assert_eq!(io::ErrorKind::InvalidInput, err.kind());
+        assert!(err.to_string().contains("control character"), "{err}");
+
+        let bad_name = Request::get(&url).header("X Note", "one");
+        let err = request_head(&bad_name).unwrap_err();
+        assert!(
+            err.to_string().contains("not a request header name"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_fixed_length_body_reads_what_it_promises() {
+        let limits = Limits::default();
+        assert_eq!(b"hello", &fixed("hello", 5, limits).unwrap()[..]);
+    }
+
+    #[test]
+    fn a_fixed_length_body_that_ends_early_is_an_error() {
+        let err = fixed("only a few", 100, Limits::default()).unwrap_err();
+        assert_eq!(io::ErrorKind::UnexpectedEof, err.kind());
+        assert!(err.to_string().contains("content-length"), "{err}");
+    }
+
+    #[test]
+    fn a_gzip_body_is_decoded_as_it_is_read() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+        encoder.write_all(b"hello world").unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let framing = Framing {
+            reader: BufReader::new(Cursor::new(compressed)),
+            kind: FramingKind::Fixed(0),
+            limits: Limits::default(),
+        };
+        // The length is irrelevant to a gzip member: the decoder reads to the
+        // member's own end.
+        let framing = Framing {
+            kind: FramingKind::UntilClose,
+            ..framing
+        };
+        let mut body = Limited {
+            inner: Decoding::Gzip(GzDecoder::new(framing)),
+            limits: Limits::default(),
+            delivered: 0,
+        };
+        let mut out = Vec::new();
+        body.read_to_end(&mut out).unwrap();
+        assert_eq!(b"hello world", &out[..]);
+    }
+
+    #[test]
     fn parses_status_and_headers() {
         let raw = "HTTP/1.1 302 Found\r\nlocation: /next\r\ncontent-length: 0\r\n\r\n";
         let mut reader = BufReader::new(Cursor::new(raw));
@@ -714,7 +1116,23 @@ mod tests {
     #[test]
     fn decodes_chunked_with_trailers() {
         let body = chunked("5\r\nhello\r\n6\r\n world\r\n0\r\nx-trace: 1\r\n\r\n").unwrap();
-        assert_eq!(body, b"hello world");
+        assert_eq!(b"hello world", &body[..]);
+    }
+
+    #[test]
+    fn a_chunked_body_arrives_a_chunk_at_a_time() {
+        // One read per chunk, not one read for the whole body: this is the
+        // streaming property, at the framing layer.
+        let raw = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let mut body = body(
+            raw,
+            FramingKind::Chunked(Chunked::default()),
+            Limits::default(),
+        );
+        let mut first = [0u8; 5];
+        body.read_exact(&mut first).unwrap();
+        assert_eq!(b"hello", &first);
+        assert_eq!(0, body.delivered % 5);
     }
 
     #[test]
@@ -725,10 +1143,15 @@ mod tests {
     }
 
     #[test]
-    fn a_chunk_larger_than_the_body_limit_is_an_error() {
-        // 0xfffffffffff is a legal parse on a 64-bit target and about 16 TiB of
-        // allocation, which used to abort the process before it was refused.
-        let err = chunked("fffffffffff\r\n").unwrap_err();
+    fn a_chunk_header_claiming_terabytes_delivers_nothing_it_does_not_have() {
+        // 0xfffffffffff is a legal parse on a 64-bit target and about 16 TiB, which
+        // used to be allocated before a byte had arrived. The chunk is streamed
+        // now; the body limit is what stops it.
+        let limits = Limits {
+            max_body: 8,
+            ..Limits::default()
+        };
+        let err = chunked_with("fffffffffff\r\nhello world\r\n", limits).unwrap_err();
         assert_eq!(io::ErrorKind::InvalidData, err.kind());
         assert!(err.to_string().contains("exceeds the"), "{err}");
     }
@@ -745,10 +1168,57 @@ mod tests {
     }
 
     #[test]
+    fn a_body_that_ends_exactly_at_the_limit_is_not_an_error() {
+        let limits = Limits {
+            max_body: 11,
+            ..Limits::default()
+        };
+        assert_eq!(
+            b"hello world",
+            &fixed("hello world", 11, limits).unwrap()[..]
+        );
+    }
+
+    #[test]
     fn a_chunk_terminator_that_is_not_crlf_is_an_error() {
         let err = chunked("5\r\nhelloXX0\r\n\r\n").unwrap_err();
         assert_eq!(io::ErrorKind::InvalidData, err.kind());
         assert!(err.to_string().contains("not followed by CRLF"), "{err}");
+    }
+
+    #[test]
+    fn a_gzip_bomb_is_refused_past_the_decode_limit() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+        encoder.write_all(&vec![0u8; 1024 * 1024]).unwrap();
+        let bomb = encoder.finish().unwrap();
+        assert!(
+            bomb.len() < 4096,
+            "the bomb should be small: {}",
+            bomb.len()
+        );
+
+        let framing = Framing {
+            reader: BufReader::new(Cursor::new(bomb)),
+            kind: FramingKind::UntilClose,
+            limits: Limits::default(),
+        };
+        let tight = Limits {
+            max_body: 64 * 1024,
+            ..Limits::default()
+        };
+        let mut body = Limited {
+            inner: Decoding::Gzip(GzDecoder::new(framing)),
+            limits: tight,
+            delivered: 0,
+        };
+        let mut out = Vec::new();
+        let err = body.read_to_end(&mut out).unwrap_err();
+        assert_eq!(io::ErrorKind::InvalidData, err.kind());
+        assert!(err.to_string().contains("exceeds the"), "{err}");
+        assert!(out.len() <= tight.max_body, "delivered {} bytes", out.len());
     }
 
     #[test]
@@ -799,26 +1269,6 @@ mod tests {
             ("content-length".to_string(), "10".to_string()),
         ];
         assert_eq!(content_length(&headers).unwrap(), Some(10));
-    }
-
-    #[test]
-    fn refuses_a_gzip_bomb_past_the_decode_limit() {
-        use flate2::write::GzEncoder;
-        use flate2::Compression;
-
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
-        encoder.write_all(&vec![0u8; 1024 * 1024]).unwrap();
-        let bomb = encoder.finish().unwrap();
-        assert!(
-            bomb.len() < 4096,
-            "the bomb should be small: {}",
-            bomb.len()
-        );
-
-        let err = gunzip(&bomb, 64 * 1024).unwrap_err();
-        assert_eq!(io::ErrorKind::InvalidData, err.kind());
-        assert!(err.to_string().contains("exceeds the"), "{err}");
-        assert_eq!(gunzip(&bomb, 1024 * 1024).unwrap().len(), 1024 * 1024);
     }
 
     #[test]

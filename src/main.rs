@@ -1,20 +1,30 @@
-//! `wayfarer fetch <url>` — one HTTPS request through a relay, with timings.
+//! `wayfarer fetch <url>` — one HTTP request through a relay, streamed.
+//!
+//! Stdout carries only the body this command was asked to write, so a body can
+//! be piped into something else without the status line and headers landing in
+//! it. Everything else — the status line, the headers, the timings, an error —
+//! goes to stderr.
 
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use wayfarer_http::{fetch_with_options, Options, Url};
+use wayfarer_http::{fetch_with_options, Options, Request, Url};
 
 const USAGE: &str = "\
 usage: wayfarer fetch <url> [options]
 
 options:
-  --relay <host:port>   relay to use (default 127.0.0.1:8081)
-  --body                write the response body to stdout
-  --out <path>          write the response body to a file
-  --max-body <bytes>    most body to accept (default 64 MiB)
-  --timeout <secs>      give up on the whole fetch after this long (default 300)
+  --relay <host:port>     relay to use (default 127.0.0.1:8081)
+  --header <name: value>  send a header (repeatable)
+  --range <spec>          ask for bytes: 0-1023, 512-, or -256
+  --body                  stream the response body to stdout
+  --out <path>            stream the response body to a file
+  --max-body <bytes>      most body to accept (default 64 MiB)
+  --timeout <secs>        give up on the whole fetch after this long (default 300)
+
+The status line, the headers and the timings go to stderr; stdout carries the
+body and nothing else.
 ";
 
 fn main() -> ExitCode {
@@ -34,6 +44,8 @@ fn main() -> ExitCode {
 
     let mut url_arg = None;
     let mut relay = "127.0.0.1:8081".to_string();
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut range = None;
     let mut show_body = false;
     let mut out_path = None;
     let mut options = Options::default();
@@ -51,6 +63,32 @@ fn main() -> ExitCode {
                     Some(v) => relay = v.clone(),
                     None => {
                         eprintln!("--relay needs a value");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--header" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => match field(v) {
+                        Some(field) => headers.push(field),
+                        None => {
+                            eprintln!("--header needs \"name: value\", got {v:?}");
+                            return ExitCode::from(2);
+                        }
+                    },
+                    None => {
+                        eprintln!("--header needs \"name: value\"");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--range" => {
+                i += 1;
+                match args.get(i).and_then(|v| range_value(v)) {
+                    Some(value) => range = Some(value),
+                    None => {
+                        eprintln!("--range needs a byte range such as 0-1023, 512- or -256");
                         return ExitCode::from(2);
                     }
                 }
@@ -117,7 +155,15 @@ fn main() -> ExitCode {
         }
     };
 
-    let response = match fetch_with_options(&relay, &url, &options) {
+    let mut request = Request::get(&url);
+    for (name, value) in headers {
+        request = request.header(name, value);
+    }
+    if let Some(value) = range {
+        request = request.header("Range", value);
+    }
+
+    let mut response = match fetch_with_options(&relay, &request, &options) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("fetch failed: {e}");
@@ -127,31 +173,84 @@ fn main() -> ExitCode {
 
     // The URL actually fetched: after a redirect this is where the body came
     // from, not what was typed.
-    println!("{} {} {}", response.url, response.status, response.reason);
+    eprintln!("{} {} {}", response.url, response.status, response.reason);
     for (name, value) in &response.headers {
-        println!("  {name}: {value}");
+        eprintln!("  {name}: {value}");
     }
-    println!(
-        "  body: {} bytes, connect {}ms, tls {}ms, ttfb {}ms, total {}ms",
-        response.body.len(),
+
+    // Only now, with a head in hand, does anything get written: a failed fetch
+    // must not leave an empty file or a body-looking stdout behind.
+    let mut sinks: Vec<Box<dyn Write>> = Vec::new();
+    if let Some(path) = out_path {
+        match std::fs::File::create(&path) {
+            Ok(file) => sinks.push(Box::new(file)),
+            Err(e) => {
+                eprintln!("could not write {path}: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if show_body {
+        sinks.push(Box::new(io::stdout()));
+    }
+
+    let mut written = 0usize;
+    let mut buf = vec![0u8; 64 * 1024];
+    let ended = loop {
+        match response.body.read(&mut buf) {
+            Ok(0) => break None,
+            Ok(n) => {
+                written += n;
+                for sink in sinks.iter_mut() {
+                    if let Err(e) = sink.write_all(&buf[..n]).and_then(|()| sink.flush()) {
+                        eprintln!("could not write after {written} bytes: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            Err(e) => break Some(e),
+        }
+    };
+
+    eprintln!(
+        "  body: {written} bytes, connect {}ms, tls {}ms, ttfb {}ms, head {}ms",
         response.timings.connect.as_millis(),
         response.timings.tls.as_millis(),
         response.timings.ttfb.as_millis(),
         response.timings.total.as_millis(),
     );
 
-    if let Some(path) = out_path {
-        if let Err(e) = std::fs::write(&path, &response.body) {
-            eprintln!("could not write {path}: {e}");
-            return ExitCode::FAILURE;
-        }
-    }
-    if show_body {
-        let _ = std::io::stdout().write_all(&response.body);
+    if let Some(e) = ended {
+        // The bytes already on stdout are a prefix, never a whole body: saying
+        // so on stderr and failing is the only honest ending a stream allows.
+        eprintln!("body ended after {written} bytes: {e}");
+        return ExitCode::FAILURE;
     }
 
     if response.status >= 400 {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+/// Splits `name: value` into a field, trimming what the shell left around it.
+fn field(text: &str) -> Option<(String, String)> {
+    let (name, value) = text.split_once(':')?;
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    Some((name.to_string(), value.trim().to_string()))
+}
+
+/// A `Range` value from `0-1023`, `512-`, `-256`, or a whole `bytes=...`.
+fn range_value(spec: &str) -> Option<String> {
+    let bytes = spec.trim();
+    let spec = bytes.strip_prefix("bytes=").unwrap_or(bytes);
+    let (from, to) = spec.split_once('-')?;
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(from) || !digits(to) || (from.is_empty() && to.is_empty()) {
+        return None;
+    }
+    Some(format!("bytes={spec}"))
 }
