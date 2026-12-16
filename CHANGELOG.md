@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The response head is read as bytes and field values are decoded lossily, so a
+  value carrying `obs-text` (0x80–0xFF) no longer fails the whole fetch. A
+  folded (obs-fold) header line is unfolded into the field above it, with the
+  fold becoming a single space, instead of being dropped; a line that is neither
+  a field nor a continuation is now an error rather than silently skipped.
 - A chunked body that ends before the final chunk is an error, matching the
   `Content-Length` case, and a chunk whose data is not followed by CRLF is
   rejected. An unparseable or conflicting `Content-Length` is rejected too,

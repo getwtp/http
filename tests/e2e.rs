@@ -33,13 +33,20 @@ fn free_port() -> u16 {
 
 /// Serves `responses` in order, one per connection, then exits the thread.
 fn serve(port: u16, responses: Vec<String>) -> thread::JoinHandle<()> {
+    let responses = responses.into_iter().map(String::into_bytes).collect();
+    serve_bytes(port, responses)
+}
+
+/// `serve` for a response that is not UTF-8: a field value may carry obs-text,
+/// so a test of one cannot be written as a `String`.
+fn serve_bytes(port: u16, responses: Vec<Vec<u8>>) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
         for response in responses {
             let (mut socket, _) = listener.accept().unwrap();
             let mut buf = [0u8; 4096];
             let _ = socket.read(&mut buf);
-            socket.write_all(response.as_bytes()).unwrap();
+            socket.write_all(&response).unwrap();
             socket.flush().unwrap();
         }
     })
@@ -109,6 +116,38 @@ fn fetches_a_plain_http_body_through_the_relay() {
 
     assert_eq!(200, response.status);
     assert_eq!(b"hello world", &response.body[..]);
+
+    stop(relay);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_latin1_field_value_and_a_folded_field_arrive_whole() {
+    let web = free_port();
+    let relay_port = free_port();
+    let mut response = b"HTTP/1.1 200 OK\r\nx-note: one\r\n  two\r\n\
+         content-disposition: filename=\"caf"
+        .to_vec();
+    response.push(0xe9);
+    response
+        .extend_from_slice(b".txt\"\r\ncontent-length: 11\r\nconnection: close\r\n\r\nhello world");
+    let server = serve_bytes(web, vec![response]);
+    let relay = start_relay(relay_port, web);
+
+    let url = Url::parse(&format!("http://127.0.0.1:{web}/")).unwrap();
+    let response = fetch(&format!("127.0.0.1:{relay_port}"), &url).expect("fetch failed");
+
+    assert_eq!(200, response.status);
+    assert_eq!(b"hello world", &response.body[..]);
+    assert_eq!(Some("one two"), response.header("x-note"));
+    assert!(
+        response
+            .header("content-disposition")
+            .unwrap()
+            .contains("caf\u{fffd}.txt"),
+        "{:?}",
+        response.header("content-disposition")
+    );
 
     stop(relay);
     server.join().unwrap();

@@ -312,39 +312,53 @@ fn content_length(headers: &[(String, String)]) -> io::Result<Option<usize>> {
     Ok(declared)
 }
 
-/// Reads one line, drawing its size down from `budget` and refusing to grow the
-/// line past what is left — the head and the chunk-size line both arrive from a
-/// peer that may never send a newline.
+/// Reads one line as bytes, drawing its size down from `budget` and refusing to
+/// grow the line past what is left — the head and the chunk-size line both
+/// arrive from a peer that may never send a newline.
+///
+/// The line stays bytes: a header field value legally carries `obs-text`
+/// (0x80–0xFF), so a latin-1 filename in `content-disposition` is a response
+/// that renders fine and must not fail the fetch. Callers decode field values
+/// lossily instead of refusing the head.
 fn read_line_limited<R: BufRead>(
     reader: &mut R,
-    line: &mut String,
+    line: &mut Vec<u8>,
     budget: &mut usize,
 ) -> io::Result<usize> {
     let room = *budget;
-    let mut bytes = Vec::new();
-    reader.take(room as u64 + 1).read_until(b'\n', &mut bytes)?;
-    if bytes.len() > room {
+    line.clear();
+    reader.take(room as u64 + 1).read_until(b'\n', line)?;
+    if line.len() > room {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("response line exceeds the {room}-byte head limit"),
         ));
     }
-    *budget -= bytes.len();
-    *line = String::from_utf8(bytes)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "response head is not UTF-8"))?;
+    *budget -= line.len();
     Ok(line.len())
+}
+
+/// A head line that is neither a field nor a continuation of one: the head is
+/// malformed, and dropping the line would hide a field that governs framing.
+fn malformed_header(line: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("malformed header line: {line:?}"),
+    )
 }
 
 fn read_head<R: BufRead>(reader: &mut R, limits: &Limits) -> io::Result<Head> {
     let mut budget = limits.max_head;
-    let mut line = String::new();
-    read_line_limited(reader, &mut line, &mut budget)?;
-    let mut parts = line.trim_end().splitn(3, ' ');
+    let mut bytes = Vec::new();
+    read_line_limited(reader, &mut bytes, &mut budget)?;
+    let status_line = String::from_utf8_lossy(&bytes);
+    let status_line = status_line.trim_end();
+    let mut parts = status_line.splitn(3, ' ');
     let version = parts.next().unwrap_or_default();
     if !version.starts_with("HTTP/") {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("bad status line: {line:?}"),
+            format!("bad status line: {status_line:?}"),
         ));
     }
     let status = parts
@@ -353,15 +367,33 @@ fn read_head<R: BufRead>(reader: &mut R, limits: &Limits) -> io::Result<Head> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad status code"))?;
     let reason = parts.next().unwrap_or("").trim().to_string();
 
-    let mut headers = Vec::new();
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut bytes = Vec::new();
     loop {
-        let mut header = String::new();
-        if read_line_limited(reader, &mut header, &mut budget)? == 0 {
+        if read_line_limited(reader, &mut bytes, &mut budget)? == 0 {
             break;
         }
-        let header = header.trim_end();
-        if header.is_empty() {
+        let line = String::from_utf8_lossy(&bytes);
+        let line = line.trim_end();
+        if line.is_empty() {
             break;
+        }
+        // A folded line is CRLF followed by SP or HTAB and continues the field
+        // above it (RFC 9112 §5.2). It is unfolded here rather than rejected,
+        // because the field the server meant is the value across both lines:
+        // a continuation that became its own line, or vanished, would change
+        // what the head says.
+        if line.starts_with(' ') || line.starts_with('\t') {
+            let continuation = line.trim_start();
+            match headers.last_mut() {
+                Some((_, value)) if value.is_empty() => value.push_str(continuation),
+                Some((_, value)) => {
+                    value.push(' ');
+                    value.push_str(continuation);
+                }
+                None => return Err(malformed_header(line)),
+            }
+            continue;
         }
         if headers.len() >= limits.max_headers {
             return Err(io::Error::new(
@@ -369,9 +401,8 @@ fn read_head<R: BufRead>(reader: &mut R, limits: &Limits) -> io::Result<Head> {
                 format!("response has more than {} headers", limits.max_headers),
             ));
         }
-        if let Some((name, value)) = header.split_once(':') {
-            headers.push((name.trim().to_string(), value.trim().to_string()));
-        }
+        let (name, value) = line.split_once(':').ok_or_else(|| malformed_header(line))?;
+        headers.push((name.trim().to_string(), value.trim().to_string()));
     }
     Ok(Head {
         status,
@@ -409,7 +440,7 @@ fn read_chunked<R: BufRead>(
     limits: &Limits,
 ) -> io::Result<()> {
     loop {
-        let mut line = String::new();
+        let mut line = Vec::new();
         let mut line_budget = MAX_CHUNK_LINE;
         if read_line_limited(reader, &mut line, &mut line_budget)? == 0 {
             return Err(io::Error::new(
@@ -417,6 +448,7 @@ fn read_chunked<R: BufRead>(
                 "chunked body ended before the final chunk",
             ));
         }
+        let line = String::from_utf8_lossy(&line);
         let size_text = line.trim().split(';').next().unwrap_or_default().trim();
         let size = usize::from_str_radix(size_text, 16).map_err(|_| {
             io::Error::new(
@@ -428,9 +460,9 @@ fn read_chunked<R: BufRead>(
             // Trailer section, ends with a blank line.
             let mut budget = limits.max_head;
             loop {
-                let mut trailer = String::new();
+                let mut trailer = Vec::new();
                 if read_line_limited(reader, &mut trailer, &mut budget)? == 0
-                    || trailer.trim_end().is_empty()
+                    || trailer.iter().all(|&b| b == b'\r' || b == b'\n')
                 {
                     break;
                 }
@@ -610,5 +642,61 @@ mod tests {
         let raw = "not http\r\n\r\n";
         let mut reader = BufReader::new(Cursor::new(raw));
         assert!(read_head(&mut reader, &Limits::default()).is_err());
+    }
+
+    fn head(raw: &[u8]) -> io::Result<Head> {
+        let mut reader = BufReader::new(Cursor::new(raw));
+        read_head(&mut reader, &Limits::default())
+    }
+
+    #[test]
+    fn accepts_a_field_value_that_is_not_utf8() {
+        // "café" written as latin-1: obs-text is legal in a field value, and
+        // refusing it failed the whole fetch over one byte a browser renders.
+        let mut raw = b"HTTP/1.1 200 OK\r\ncontent-disposition: filename=\"caf".to_vec();
+        raw.push(0xe9);
+        raw.extend_from_slice(b".txt\"\r\n\r\n");
+
+        let head = head(&raw).unwrap();
+        assert_eq!(head.headers[0].0, "content-disposition");
+        assert!(
+            head.headers[0].1.contains("caf\u{fffd}.txt"),
+            "{}",
+            head.headers[0].1
+        );
+    }
+
+    #[test]
+    fn accepts_a_non_utf8_reason_phrase() {
+        let mut raw = b"HTTP/1.1 404 Caf".to_vec();
+        raw.push(0xe9);
+        raw.extend_from_slice(b"\r\ncontent-length: 0\r\n\r\n");
+        assert_eq!(head(&raw).unwrap().status, 404);
+    }
+
+    #[test]
+    fn unfolds_a_folded_header_into_the_field_above_it() {
+        let raw = b"HTTP/1.1 200 OK\r\nx-note: one\r\n  two\r\ncontent-length: 0\r\n\r\n";
+        let head = head(raw).unwrap();
+        assert_eq!(head.headers.len(), 2);
+        assert_eq!(
+            head.headers[0],
+            ("x-note".to_string(), "one two".to_string())
+        );
+    }
+
+    #[test]
+    fn a_head_line_with_no_colon_is_malformed() {
+        let raw = b"HTTP/1.1 200 OK\r\nthis is not a header\r\n\r\n";
+        let err = head(raw).unwrap_err();
+        assert_eq!(io::ErrorKind::InvalidData, err.kind());
+        assert!(err.to_string().contains("malformed header line"), "{err}");
+    }
+
+    #[test]
+    fn a_folded_line_before_any_field_is_malformed() {
+        let raw = b"HTTP/1.1 200 OK\r\n  orphaned\r\n\r\n";
+        let err = head(raw).unwrap_err();
+        assert!(err.to_string().contains("malformed header line"), "{err}");
     }
 }
