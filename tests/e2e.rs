@@ -77,9 +77,8 @@ fn slurp_err(response: &mut Response) -> io::Error {
         .expect_err("a body that is short must not read as complete")
 }
 
-fn stop(mut relay: Child) {
-    let _ = relay.kill();
-    let _ = relay.wait();
+fn stop(relay: Relay) {
+    drop(relay);
 }
 
 /// `serve`, keeping the request line of every connection it answers.
@@ -167,7 +166,22 @@ fn relay_path() -> PathBuf {
         .unwrap_or_else(|| manifest.join("../wayfarer/relay/src/relay.mjs"))
 }
 
-fn start_relay(port: u16, allow_ports: &[u16]) -> Child {
+/// The relay child, killed when it goes out of scope however the test ends.
+///
+/// A test that panics before `stop` used to leak the child, and the child holds
+/// the stdout it inherited: the run that found the leak did not return at all
+/// under a pipe, because the reader waited for an end that a dead test never
+/// wrote. Holding the child in a guard means a red test ends like a green one.
+struct Relay(Child);
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn start_relay(port: u16, allow_ports: &[u16]) -> Relay {
     let ports = allow_ports
         .iter()
         .map(u16::to_string)
@@ -184,7 +198,7 @@ fn start_relay(port: u16, allow_ports: &[u16]) -> Child {
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return child;
+            return Relay(child);
         }
         thread::sleep(Duration::from_millis(50));
     }
