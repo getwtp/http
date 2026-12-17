@@ -400,6 +400,261 @@ fn a_protocol_relative_redirect_goes_to_the_host_it_names() {
     target.join().unwrap();
 }
 
+// The credential the caller sets is the caller's, and a redirect does not get to
+// hand it to someone else. A hop within one origin is the same party, so the
+// field goes on; a hop that leaves it — another port, another host, another
+// scheme — is a different origin, and there the field is dropped for the rest of
+// the chain rather than kept and replayed when the chain comes back.
+
+#[test]
+fn a_same_origin_redirect_keeps_the_authorization_header() {
+    let web = free_port();
+    let relay_port = free_port();
+    let (server, seen) = serve_capturing_heads(
+        web,
+        vec![
+            "HTTP/1.1 302 Found\r\nlocation: /new\r\ncontent-length: 0\r\n\r\n".to_string(),
+            "HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\nmoved".to_string(),
+        ],
+    );
+    let relay = start_relay(relay_port, &[web]);
+
+    let url = Url::parse(&format!("http://127.0.0.1:{web}/old")).unwrap();
+    let request = Request::get(&url).header("Authorization", "Bearer t0ken");
+    let mut response = fetch(&format!("127.0.0.1:{relay_port}"), &request).expect("fetch failed");
+
+    assert_eq!(200, response.status);
+    assert_eq!(b"moved", &slurp(&mut response)[..]);
+
+    let heads = seen.lock().unwrap().clone();
+    assert_eq!(2, heads.len(), "{heads:?}");
+    assert!(
+        carries(&heads[0], "authorization"),
+        "the first hop must carry what the caller set: {}",
+        heads[0]
+    );
+    assert!(
+        carries(&heads[1], "authorization"),
+        "a redirect within one origin must carry the credential on: {}",
+        heads[1]
+    );
+
+    stop(relay);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_cross_origin_redirect_drops_the_authorization_header() {
+    // An open redirect on an honest site is the common case: the attacker does
+    // not read the field here, it chooses where the request goes next.
+    let honest = free_port();
+    let elsewhere = free_port();
+    let relay_port = free_port();
+    let (first_server, seen_first) = serve_capturing_heads(
+        honest,
+        vec![format!(
+            "HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:{elsewhere}/next\r\n\
+             content-length: 0\r\n\r\n"
+        )],
+    );
+    let (second_server, seen_second) = serve_capturing_heads(
+        elsewhere,
+        vec!["HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\nother".to_string()],
+    );
+    let relay = start_relay(relay_port, &[honest, elsewhere]);
+
+    let url = Url::parse(&format!("http://127.0.0.1:{honest}/old")).unwrap();
+    let request = Request::get(&url).header("Authorization", "Bearer t0ken");
+    let mut response = fetch(&format!("127.0.0.1:{relay_port}"), &request).expect("fetch failed");
+
+    assert_eq!(200, response.status);
+    assert_eq!(b"other", &slurp(&mut response)[..]);
+
+    let first = seen_first.lock().unwrap().clone();
+    let second = seen_second.lock().unwrap().clone();
+    assert_eq!(1, first.len(), "{first:?}");
+    assert_eq!(1, second.len(), "{second:?}");
+    assert!(
+        carries(&first[0], "authorization"),
+        "the credential must reach the origin the caller named: {}",
+        first[0]
+    );
+    assert!(
+        !carries(&second[0], "authorization"),
+        "a redirect to another origin must not replay the credential: {}",
+        second[0]
+    );
+
+    stop(relay);
+    first_server.join().unwrap();
+    second_server.join().unwrap();
+}
+
+#[test]
+fn a_chain_that_leaves_the_origin_and_returns_does_not_resurrect_the_token() {
+    // A -> B -> A is a cross-origin hop at step one. The request that comes back
+    // to A is not the request that left it, so the token belongs to nobody.
+    let a = free_port();
+    let b = free_port();
+    let relay_port = free_port();
+    let (first_server, seen_a) = serve_capturing_heads(
+        a,
+        vec![
+            format!("HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:{b}/hop\r\ncontent-length: 0\r\n\r\n"),
+            "HTTP/1.1 200 OK\r\ncontent-length: 4\r\nconnection: close\r\n\r\nback".to_string(),
+        ],
+    );
+    let (second_server, seen_b) = serve_capturing_heads(
+        b,
+        vec![format!(
+            "HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:{a}/back\r\ncontent-length: 0\r\n\r\n"
+        )],
+    );
+    let relay = start_relay(relay_port, &[a, b]);
+
+    let url = Url::parse(&format!("http://127.0.0.1:{a}/start")).unwrap();
+    let request = Request::get(&url).header("Authorization", "Bearer t0ken");
+    let mut response = fetch(&format!("127.0.0.1:{relay_port}"), &request).expect("fetch failed");
+
+    assert_eq!(200, response.status);
+    assert_eq!(b"back", &slurp(&mut response)[..]);
+
+    let at_a = seen_a.lock().unwrap().clone();
+    let at_b = seen_b.lock().unwrap().clone();
+    assert_eq!(2, at_a.len(), "{at_a:?}");
+    assert_eq!(1, at_b.len(), "{at_b:?}");
+    assert!(carries(&at_a[0], "authorization"), "{}", at_a[0]);
+    assert!(
+        !carries(&at_b[0], "authorization"),
+        "the first hop leaves the origin, so the token stops here: {}",
+        at_b[0]
+    );
+    assert!(
+        !carries(&at_a[1], "authorization"),
+        "coming back is not the same request, so the token must not reappear: {}",
+        at_a[1]
+    );
+
+    stop(relay);
+    first_server.join().unwrap();
+    second_server.join().unwrap();
+}
+
+#[test]
+fn a_redirect_from_https_to_http_drops_the_authorization_header() {
+    let fixture = fixture_certificate("127.0.0.1");
+    let secure = free_port();
+    let plain = free_port();
+    let relay_port = free_port();
+    let (first_server, seen_secure) = serve_tls_capturing(
+        secure,
+        fixture.leaf,
+        fixture.key,
+        vec![format!(
+            "HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:{plain}/next\r\ncontent-length: 0\r\n\r\n"
+        )],
+    );
+    let (second_server, seen_plain) = serve_capturing_heads(
+        plain,
+        vec!["HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\nplain".to_string()],
+    );
+    let relay = start_relay(relay_port, &[secure, plain]);
+
+    let url = Url::parse(&format!("https://127.0.0.1:{secure}/old")).unwrap();
+    let request = Request::get(&url).header("Authorization", "Bearer t0ken");
+    let options = Options {
+        roots: vec![fixture.root],
+        ..Options::default()
+    };
+    let mut response = fetch_with_options(&format!("127.0.0.1:{relay_port}"), &request, &options)
+        .expect("fetch failed");
+
+    assert_eq!(200, response.status);
+    assert_eq!(b"plain", &slurp(&mut response)[..]);
+
+    let secure = seen_secure.lock().unwrap().clone();
+    let plain = seen_plain.lock().unwrap().clone();
+    assert_eq!(1, secure.len(), "{secure:?}");
+    assert_eq!(1, plain.len(), "{plain:?}");
+    assert!(carries(&secure[0], "authorization"), "{}", secure[0]);
+    assert!(
+        !carries(&plain[0], "authorization"),
+        "a downgrade to http is another origin, so the token must not follow: {}",
+        plain[0]
+    );
+
+    stop(relay);
+    first_server.join().unwrap();
+    second_server.join().unwrap();
+}
+
+#[test]
+fn a_cross_origin_redirect_drops_the_credentials_and_the_host_the_caller_set() {
+    // The question is the caller-supplied field set, not one field: this crate
+    // has no cookie jar of its own, so a `Cookie` the caller sets is the same
+    // exposure as `Authorization`, and so is the proxy credential. A `Host` the
+    // caller set names their target at the origin they aimed at, so it goes with
+    // the credential rather than telling the next origin what that was.
+    let honest = free_port();
+    let elsewhere = free_port();
+    let relay_port = free_port();
+    let (first_server, _) = serve_capturing_heads(
+        honest,
+        vec![format!(
+            "HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:{elsewhere}/next\r\n\
+             content-length: 0\r\n\r\n"
+        )],
+    );
+    let (second_server, seen_second) = serve_capturing_heads(
+        elsewhere,
+        vec!["HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok".to_string()],
+    );
+    let relay = start_relay(relay_port, &[honest, elsewhere]);
+
+    let url = Url::parse(&format!("http://127.0.0.1:{honest}/old")).unwrap();
+    let request = Request::get(&url)
+        .header("Authorization", "Bearer t0ken")
+        .header("Cookie", "session=s3cret")
+        .header("Proxy-Authorization", "Basic cHJveHk=")
+        .header("Host", "internal.vhost.test")
+        // Not an identity: the caller asked for a range of the resource, and a
+        // redirect to the resource it moved to still means that range.
+        .header("Range", "bytes=0-4");
+    let mut response = fetch(&format!("127.0.0.1:{relay_port}"), &request).expect("fetch failed");
+
+    assert_eq!(200, response.status);
+    assert_eq!(b"ok", &slurp(&mut response)[..]);
+
+    let second = seen_second.lock().unwrap().clone();
+    assert_eq!(1, second.len(), "{second:?}");
+    for field in ["authorization", "cookie", "proxy-authorization"] {
+        assert!(
+            !carries(&second[0], field),
+            "{field} followed a redirect to another origin: {}",
+            second[0]
+        );
+    }
+    assert!(
+        carries(&second[0], "range"),
+        "a field that is not an identity must survive: {}",
+        second[0]
+    );
+    assert!(
+        !second[0].contains("internal.vhost.test"),
+        "the host the caller aimed at the first origin went on: {}",
+        second[0]
+    );
+    assert!(
+        last_carries(&second[0], "host", &format!("127.0.0.1:{elsewhere}")),
+        "the request to the new origin must name that origin: {}",
+        second[0]
+    );
+
+    stop(relay);
+    first_server.join().unwrap();
+    second_server.join().unwrap();
+}
+
 #[test]
 fn the_command_prints_the_url_it_finally_fetched() {
     let web = free_port();
@@ -699,6 +954,63 @@ fn fixture_certificate(name: &str) -> Fixture {
         leaf: leaf.der().to_vec(),
         key: key.serialize_der(),
     }
+}
+
+/// `serve_tls`, keeping the whole request head of every connection it answers.
+#[allow(deprecated)] // `builder` is the only spelling without naming a provider twice.
+fn serve_tls_capturing(
+    port: u16,
+    cert: Vec<u8>,
+    key: Vec<u8>,
+    responses: Vec<String>,
+) -> (thread::JoinHandle<()>, Arc<Mutex<Vec<String>>>) {
+    let config = Arc::new(
+        ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(cert)],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
+            )
+            .expect("the fixture certificate must be usable by rustls"),
+    );
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let requests = Arc::clone(&seen);
+    let handle = thread::spawn(move || {
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        for response in responses {
+            let (tcp, _) = listener.accept().unwrap();
+            let conn = ServerConnection::new(Arc::clone(&config)).unwrap();
+            let mut tls = StreamOwned::new(conn, tcp);
+            let mut buf = [0u8; 4096];
+            let n = tls.read(&mut buf).unwrap_or(0);
+            requests
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&buf[..n]).to_string());
+            let _ = tls.write_all(response.as_bytes());
+            let _ = tls.flush();
+            let _ = tls.sock.shutdown(std::net::Shutdown::Write);
+        }
+    });
+    (handle, seen)
+}
+
+/// Whether a captured request head carries the field named `name`, in any case:
+/// a field name is case-insensitive, so `authorization:` is the same field.
+fn carries(head: &str, name: &str) -> bool {
+    head.to_ascii_lowercase()
+        .contains(&format!("{}:", name.to_ascii_lowercase()))
+}
+
+/// Whether the last field named `name` carries exactly `value`: a default this
+/// crate writes and a field the caller set can both be present in a head only if
+/// one is the other's override, so the last one is the one on the wire.
+fn last_carries(head: &str, name: &str, value: &str) -> bool {
+    let prefix = format!("{}:", name.to_ascii_lowercase());
+    head.lines()
+        .rfind(|line| line.to_ascii_lowercase().starts_with(&prefix))
+        .map(|line| line[prefix.len()..].trim() == value)
+        .unwrap_or(false)
 }
 
 /// Serves `responses` over TLS, one per connection, then exits the thread.

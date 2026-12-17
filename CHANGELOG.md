@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- A redirect that leaves the origin no longer carries the caller's credential
+  with it. A hop to another origin -- another scheme, host or port, as RFC 6454
+  defines it -- drops `Authorization`, `Proxy-Authorization` and `Cookie` from
+  the request that follows, and a chain that comes back to the first origin
+  does not get them back: the request that returns is not the request that
+  left. `Range` and the conditional headers describe the resource rather than
+  the caller, and still cross. No public API changes.
 - `wtp` moves from `v1.3.0` to `v1.7.0`, the wire core the rest of the
   organisation pins. One thing is observable, and only on the wire:
   `Config::default()` in `v1.7.0` offers version 2 in `HELLO` (with v1-encoded
