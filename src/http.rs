@@ -85,6 +85,10 @@ pub struct Options {
 /// the caller sets is sent as written instead of the default this crate would
 /// have used.
 ///
+/// A redirect that leaves the origin the caller named does not carry the
+/// caller's credential with it: see [`fetch_with_options`] for which fields that
+/// is.
+///
 /// ```
 /// # use wayfarer_http::{Request, Url};
 /// let url = Url::parse("http://127.0.0.1:8081/big.bin").unwrap();
@@ -546,6 +550,15 @@ pub fn fetch_with(relay: &str, request: &Request, limits: Limits) -> io::Result<
 /// of slow hops cannot outlast `options.timeouts.total`. It stops at the
 /// response head: the body is read afterwards, by the caller, under the read
 /// deadline of the socket it arrived on.
+///
+/// A hop is taken against the origin (RFC 6454) of the request that produced it,
+/// not against the origin the caller first named. A hop to another origin —
+/// another scheme, host or port — drops the caller's credential (`Authorization`,
+/// `Proxy-Authorization`, `Cookie`) and any `Host` the caller set from the
+/// request that leaves, and a chain that comes back afterwards does not get them
+/// back: the request that returns is not the request that left. The fields that
+/// describe the resource rather than who is asking (`Range`, a conditional
+/// header) are carried across every hop.
 pub fn fetch_with_options(
     relay: &str,
     request: &Request,
@@ -563,12 +576,59 @@ pub fn fetch_with_options(
         let Some(location) = response.header("location") else {
             return Ok(response);
         };
-        current = join(&current, location)?;
+        let next = join(&current, location)?;
+        // A hop that leaves the origin is a different party, and the credential
+        // was sent to the one the caller named. It is dropped here and stays
+        // dropped: a chain that later comes back to the first origin is not the
+        // request that left it, so the token does not reappear.
+        if !same_origin(&current, &next) {
+            followed.headers.retain(|(name, _)| survives_a_hop(name));
+        }
+        current = next;
     }
     Err(io::Error::other("too many redirects"))
 }
 
 const MAX_REDIRECTS: usize = 5;
+
+/// The fields that carry the caller's credential rather than the request: a
+/// name here is the caller proving who they are, so it belongs to the origin
+/// they sent it to and not to wherever a redirect points next.
+///
+/// `Cookie` is in this set because this crate keeps no cookie jar of its own: a
+/// cookie that follows a redirect is the same exposure as a bearer token, only
+/// with the session instead of the token. `Proxy-Authorization` is a credential
+/// too, and RFC 9110 has it scoped to the proxy hop it was written for.
+fn is_credential(name: &str) -> bool {
+    ["authorization", "proxy-authorization", "cookie", "cookie2"]
+        .iter()
+        .any(|credential| name.eq_ignore_ascii_case(credential))
+}
+
+/// Whether a field the caller set is still the request's to make after a hop to
+/// another origin.
+///
+/// A credential stops here because it proves who is asking the origin that was
+/// named. A `Host` the caller set stops here for a related reason: it names a
+/// virtual host at the origin the caller aimed at, and sending it on would
+/// disclose the caller's target to a party that was chosen for them — the new
+/// origin's own authority is the host of that request.
+fn survives_a_hop(name: &str) -> bool {
+    !is_credential(name) && !name.eq_ignore_ascii_case("host")
+}
+
+/// Whether two URLs are the same origin, as RFC 6454 §5 defines it: the scheme,
+/// the host and the port all equal. A host name is compared without case
+/// because it is a name.
+///
+/// A downgrade from `https` to `http` is a different origin even when the host
+/// and the port are written the same way, which is the case that matters: what
+/// was sent over a channel worth having must not be replayed on one that is not.
+fn same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme.eq_ignore_ascii_case(&b.scheme)
+        && a.host.eq_ignore_ascii_case(&b.host)
+        && a.port == b.port
+}
 
 /// Resolves a `Location` header against the URL that produced it, as RFC 3986
 /// §5.3 does: a reference is a path, a query, or both, and only the parts it
@@ -1417,5 +1477,87 @@ mod tests {
         let raw = b"HTTP/1.1 200 OK\r\n  orphaned\r\n\r\n";
         let err = head(raw).unwrap_err();
         assert!(err.to_string().contains("malformed header line"), "{err}");
+    }
+
+    fn url(text: &str) -> Url {
+        Url::parse(text).unwrap()
+    }
+
+    #[test]
+    fn an_origin_is_the_scheme_the_host_and_the_port() {
+        // Same origin: the name's case is not part of it, and a port written
+        // out is the port the scheme already implies.
+        assert!(same_origin(
+            &url("https://example.com/a"),
+            &url("https://example.com/b")
+        ));
+        assert!(same_origin(
+            &url("https://Example.COM/"),
+            &url("https://example.com/")
+        ));
+        assert!(same_origin(
+            &url("http://example.com:80/"),
+            &url("http://example.com/")
+        ));
+
+        // Another origin: any one of the three differing is enough.
+        assert!(!same_origin(
+            &url("https://example.com/"),
+            &url("http://example.com/")
+        ));
+        assert!(!same_origin(
+            &url("https://example.com/"),
+            &url("https://other.com/")
+        ));
+        assert!(!same_origin(
+            &url("http://example.com:8080/"),
+            &url("http://example.com/")
+        ));
+        assert!(!same_origin(
+            &url("http://example.com/"),
+            &url("http://127.0.0.1/")
+        ));
+        // A downgrade is another origin even where host and port are written
+        // the same, which is the case the wire test cannot stage: one port
+        // cannot be both TLS and plain.
+        assert!(!same_origin(
+            &url("https://example.com:8443/"),
+            &url("http://example.com:8443/")
+        ));
+    }
+
+    #[test]
+    fn a_field_that_names_the_caller_or_their_target_stops_at_a_hop() {
+        for name in ["Authorization", "Cookie", "Host", "host"] {
+            assert!(!survives_a_hop(name), "{name}");
+        }
+        for name in ["Range", "If-None-Match", "Accept", "Set-Cookie", "X-Token"] {
+            assert!(survives_a_hop(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_caller_credential_is_named_without_case_and_nothing_else_is() {
+        for name in [
+            "Authorization",
+            "authorization",
+            "AUTHORIZATION",
+            "Proxy-Authorization",
+            "Cookie",
+            "cookie2",
+        ] {
+            assert!(is_credential(name), "{name}");
+        }
+        // These describe the request, not who is making it, so a hop keeps them.
+        for name in [
+            "Range",
+            "If-None-Match",
+            "Accept",
+            "Host",
+            "Set-Cookie",
+            "X-Token",
+        ] {
+            assert!(!is_credential(name), "{name}");
+        }
     }
 }
