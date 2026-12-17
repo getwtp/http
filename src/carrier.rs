@@ -2,6 +2,11 @@
 //!
 //! It speaks one subprotocol (`wayfarer-transport`), sends only binary messages,
 //! and masks every frame because that is what a client must do.
+//!
+//! The relay is untrusted, so the transport bounds what it will carry instead of
+//! trusting a length the relay declared: one message, in either direction, is at
+//! most [`MAX_MESSAGE`]. This is our number, not a dependency's default — the
+//! upgrade, the framing and the length rule are all written here.
 
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -26,6 +31,31 @@ const OP_PONG: u8 = 0xA;
 /// hundred bytes; the cap is here because the peer on the other end may never
 /// send the blank line that ends the head.
 const MAX_UPGRADE_HEAD: usize = 8 * 1024;
+
+/// The WTP frame payload the session allows by default: `wtp::Config::max_frame`
+/// is 64 KiB, and a message is sized in whole frames of that.
+const WTP_MAX_FRAME: usize = 64 * 1024;
+
+/// Frames one message may coalesce. The reference relay's carrier accepts
+/// `max_frame * 32` per message for exactly this reason.
+const COALESCED_FRAMES: usize = 32;
+
+/// The largest WebSocket message this carrier will send or accept, in bytes.
+///
+/// A WTP frame is at most [`WTP_MAX_FRAME`] (64 KiB, `wtp::Config::max_frame`),
+/// and one binary message may carry several complete frames back to back, so a
+/// message is not a frame and cannot be bounded by the frame limit. This is the
+/// one number both directions of this carrier use: [`Carrier::send`] refuses a
+/// message above it, and [`Carrier::recv`] refuses a declared length above it
+/// *before* reading the payload, so a hostile relay's number never becomes an
+/// allocation. The reference relay states the same bound on its accept side
+/// (`relay/src/relay.mjs`: `maxPayload: maxFrame * 32`).
+///
+/// The WTP codec still enforces the negotiated `max_frame` on every frame it
+/// parses; that check is about protocol conformance, and it runs after the bytes
+/// are here. This ceiling is the transport's own bound on how many bytes may be
+/// here at all.
+pub const MAX_MESSAGE: usize = WTP_MAX_FRAME * COALESCED_FRAMES;
 
 pub struct Carrier {
     tcp: TcpStream,
@@ -151,8 +181,12 @@ impl Carrier {
         }
     }
 
-    /// Sends one binary message.
+    /// Sends one binary message, refusing one above [`MAX_MESSAGE`] — the same
+    /// ceiling [`Carrier::recv`] holds the relay to.
     pub fn send(&mut self, payload: &[u8]) -> io::Result<()> {
+        if payload.len() > MAX_MESSAGE {
+            return Err(above_ceiling(payload.len() as u64));
+        }
         let mut frame = Vec::with_capacity(payload.len() + 14);
         frame.push(0x80 | OP_BINARY);
         let mut mask = [0u8; 4];
@@ -177,18 +211,23 @@ impl Carrier {
     }
 
     /// Waits for the next binary message. `Ok(None)` means the relay closed.
+    ///
+    /// A message is bounded by [`MAX_MESSAGE`] however it is split: a declared
+    /// frame is refused by [`Carrier::read_frame`] before its payload is read,
+    /// and fragmentation cannot walk past the ceiling because the pieces are
+    /// counted together before they are appended.
     pub fn recv(&mut self) -> io::Result<Option<Vec<u8>>> {
         let mut message = Vec::new();
         loop {
             match self.read_frame()? {
                 Some((OP_BINARY, payload, fin)) => {
-                    message.extend_from_slice(&payload);
+                    Self::append(&mut message, &payload)?;
                     if fin {
                         return Ok(Some(message));
                     }
                 }
                 Some((OP_CONT, payload, fin)) => {
-                    message.extend_from_slice(&payload);
+                    Self::append(&mut message, &payload)?;
                     if fin {
                         return Ok(Some(message));
                     }
@@ -202,6 +241,17 @@ impl Carrier {
                 None => return Ok(None),
             }
         }
+    }
+
+    /// Appends one piece of a fragmented message, refusing the piece that would
+    /// take the message past [`MAX_MESSAGE`].
+    fn append(message: &mut Vec<u8>, piece: &[u8]) -> io::Result<()> {
+        let total = message.len() as u64 + piece.len() as u64;
+        if total > MAX_MESSAGE as u64 {
+            return Err(above_ceiling(total));
+        }
+        message.extend_from_slice(piece);
+        Ok(())
     }
 
     fn send_control(&mut self, opcode: u8, payload: &[u8]) -> io::Result<()> {
@@ -233,7 +283,14 @@ impl Carrier {
                 let b = self.take(8)?.ok_or_else(eof)?;
                 let mut raw = [0u8; 8];
                 raw.copy_from_slice(&b);
-                u64::from_be_bytes(raw) as usize
+                let declared = u64::from_be_bytes(raw);
+                // The relay's own number, refused before a byte of payload is
+                // read: this is the whole difference between a bound and a
+                // buffer that grows until a deadline ends it.
+                if declared > MAX_MESSAGE as u64 {
+                    return Err(above_ceiling(declared));
+                }
+                declared as usize
             }
             n => n,
         };
@@ -270,6 +327,19 @@ impl Carrier {
 
 fn rng_error() -> io::Error {
     io::Error::other("no randomness available")
+}
+
+/// A message the relay's own header asked for that this carrier will not carry.
+/// `InvalidData` and a carrier-level message: the relay's transport claim was
+/// refused, which is not a WTP stream fault and must be blamed as one or the
+/// other and not both.
+fn above_ceiling(bytes: u64) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "a {bytes}-byte WebSocket message is above this carrier's {MAX_MESSAGE}-byte ceiling"
+        ),
+    )
 }
 
 fn eof() -> io::Error {

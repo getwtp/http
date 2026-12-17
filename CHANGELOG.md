@@ -9,6 +9,13 @@
   does not get them back: the request that returns is not the request that
   left. `Range` and the conditional headers describe the resource rather than
   the caller, and still cross. No public API changes.
+- **Security:** the WebSocket carrier now refuses a message above
+  `carrier::MAX_MESSAGE` (2 MiB: `wtp`'s 64 KiB frame limit times the 32 frames
+  one message may coalesce) from the frame header alone, before its payload is
+  read, in both directions. A relay that declared a gibibyte used to hold the
+  client's buffer until the read deadline — 28 MiB resident and a 1.5 s wait in
+  this crate's own test — and is now refused with `InvalidData` naming the
+  ceiling in 15 µs with 216 KiB held (getwtp/http#27).
 - `wtp` moves from `v1.3.0` to `v1.7.0`, the wire core the rest of the
   organisation pins. One thing is observable, and only on the wire:
   `Config::default()` in `v1.7.0` offers version 2 in `HELLO` (with v1-encoded
