@@ -4,7 +4,7 @@ HTTP/1.1 and TLS over WTP: the HTTP/HTTPS layer of a [Wayfarer](https://github.c
 proxy, as a library and a command.
 
 ```sh
-cargo test                        # 47 unit tests, 8 command, and 23 end-to-end runs against a real relay
+cargo test                        # 47 unit tests, 8 command, 6 carrier, and 23 end-to-end runs against a real relay
 cargo clippy --all-targets        # must be clean; clippy::all is denied
 cargo run -- fetch https://example.com/
 cargo run -- fetch https://example.com/big.bin --range 0-1023 --body > first-kib
@@ -115,6 +115,15 @@ each one is checked before it reaches an allocation. `fetch` uses
 | `max_body` | 64 MiB | a declared length, a stream, or a decompressed gzip body past it |
 | `max_head` | 64 KiB | a status line, headers or chunked trailer past it |
 | `max_headers` | 256 | more header fields than that |
+
+One bound sits below HTTP, on the transport that carries it: a WebSocket message
+is at most `carrier::MAX_MESSAGE`, 2 MiB — `wtp`'s 64 KiB frame limit times the
+32 frames one message may coalesce — and the carrier holds both directions to it.
+A relay that declares a longer message is refused from the frame header alone, as
+`InvalidData` naming the ceiling, so the length it declared never becomes a
+buffer the client holds. The WTP codec still checks every frame against the
+`max_frame` the session negotiated; this ceiling is the transport's own bound on
+how many bytes may be here at all.
 
 A frame that ends before its length or before the final chunk is an error, never
 a short body. A chunk header claiming sixteen terabytes allocates nothing: the
